@@ -77,3 +77,5 @@ app/src/main/kotlin/dev/aigw/app/ui/AppViewModel.kt|fun syncRates()|模型页手
 app/src/main/kotlin/dev/aigw/app/ui/AppViewModel.kt|private suspend fun reapplyRates|拿到新表后原地刷新模型倍率，不重拉目录
 app/src/main/kotlin/dev/aigw/app/ui/ModelsScreen.kt|private fun RateFootnote(|倍率数据只用一行脚注，不许做成整块卡片挤占列表第一条
 app/src/main/kotlin/dev/aigw/app/ui/ModelsScreen.kt|val rateLabel = extra["rate"]|模型行内倍率标签（这是用户看到的数字本体）
+app/src/main/kotlin/dev/aigw/app/MainActivity.kt|val lastSubPage = remember|二级页退出动画期间要用冻结的页面渲染（否则滑走的是空容器，返回观感生硬）
+app/src/main/kotlin/dev/aigw/app/MainActivity.kt|slideInVertically(|底栏返回时要有滑入位移，不能只做线性淡入

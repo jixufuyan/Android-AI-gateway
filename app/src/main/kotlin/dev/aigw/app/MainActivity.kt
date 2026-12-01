@@ -16,6 +16,13 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.slideInVertically
+
+import androidx.compose.animation.core.FastOutSlowInEasing
+
+import androidx.compose.animation.core.LinearEasing
+
+import androidx.compose.animation.core.FastOutLinearInEasing
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -200,6 +207,13 @@ private enum class Tab(val label: String, val icon: ImageVector) {
 private fun AppRoot(viewModel: AppViewModel, state: AppUiState) {
     var tab by remember { mutableStateOf(Tab.Home) }
     var subPage by remember { mutableStateOf<SubPage?>(null) }
+    // 退出动画期间要保留「正在退出的那一页」：subPage 一旦置 null，
+    // 下面的 when 会命中 else -> {}，滑走的只是一个空容器，页面内容瞬间消失。
+    // 用 LaunchedEffect 在组合之外同步，避免「组合中写状态」引发额外重组。
+    val lastSubPage = remember { mutableStateOf<SubPage?>(null) }
+    LaunchedEffect(subPage) {
+        if (subPage != null) lastSubPage.value = subPage
+    }
     // 上次崩溃过就直接打开崩溃页：用户重进时最想看的就是「为什么崩了」
     var crashChecked by remember { mutableStateOf(false) }
 
@@ -258,10 +272,24 @@ private fun AppRoot(viewModel: AppViewModel, state: AppUiState) {
             // 二级页隐藏底栏：淡出/淡入跟随二级页滑入滑出（不直接移除），
             // 过渡期间不会露出主页面底部的空白；主页面布局已冻结
             // （boxBottom/78dp 恒定），底栏槽位高度变化不影响列表滚动位置。
+            //
+            // 动效细节（之前只有 200ms 线性淡入淡出，返回时看起来很生硬）：
+            //  · 入场：从下方 40% 自身高度滑上来 + 淡入，300ms，时长略长于二级页 280ms 的滑出，
+            //    让「页面滑走」先完成、底栏再落位，视线有先后而不是两件事挤在一起。
+            //  · 出场：直接淡出 160ms 且不加位移——二级页正在从右侧盖上来，
+            //    底栏若同时往下掉会在接缝处闪出一块背景色。
             AnimatedVisibility(
                 visible = subPage == null,
-                enter = fadeIn(tween(200)),
-                exit = fadeOut(tween(200)),
+                enter = slideInVertically(
+                    initialOffsetY = { it * 2 / 5 },
+                    animationSpec = tween(durationMillis = 300, easing = FastOutSlowInEasing),
+                ) + fadeIn(
+                    animationSpec = tween(durationMillis = 240, easing = LinearEasing),
+                ),
+                exit = fadeOut(
+                    animationSpec = tween(durationMillis = 160, easing = LinearEasing),
+                ),
+                label = "bottomBar",
             ) {
                 if (floatingNav) {
                     FloatingNavBar(tab, subPage, hazeState, onSelect = { item ->
@@ -321,14 +349,23 @@ private fun AppRoot(viewModel: AppViewModel, state: AppUiState) {
             )
         }
         // 二级页覆盖层：填满整个内容区（含主页面底部冻结的留白与导航条区域），
-        // 滑入盖在主 tab 上，返回滑出
+        // 滑入盖在主 tab 上，返回滑出。
+        //
+        // 时间轴（返回）：二级页 220ms 滑出 → 底栏 300ms 滑入（稍晚落位）。
+        // 二级页滑出比底栏入场快一点，视觉上是「先让开、再归位」，不会两件事糊在一起。
         AnimatedVisibility(
                 visible = subPage != null,
-                enter = slideInHorizontally { it } + fadeIn(),
-                exit = slideOutHorizontally { it } + fadeOut(),
+                enter = slideInHorizontally(
+                    animationSpec = tween(durationMillis = 280, easing = FastOutSlowInEasing),
+                ) { it } + fadeIn(animationSpec = tween(durationMillis = 180)),
+                exit = slideOutHorizontally(
+                    animationSpec = tween(durationMillis = 220, easing = FastOutLinearInEasing),
+                ) { it } + fadeOut(animationSpec = tween(durationMillis = 160)),
                 label = "subPage",
             ) {
-                when (val page = subPage) {
+                // 用 lastSubPage 而不是 subPage：subPage 置 null 后这里仍是「刚退出的那一页」，
+                // 滑出动画期间内容是完整的，不会先变空白再滑走。
+                when (val page = lastSubPage.value) {
                 is SubPage.ProviderDetail -> ProviderDetailScreen(
                     providerId = page.providerId,
                     state = state,
