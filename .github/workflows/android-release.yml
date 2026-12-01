@@ -77,6 +77,33 @@ jobs:
             exit 1
           fi
 
+      - name: 校验版本号（防发错版本）
+        run: |
+          # 发版最常见的错误：版本号与产物不一致、或把旧版本号又发一遍。
+          # 1) 从 gradle 读版本号（唯一真实来源）
+          # 只认「行首缩进 + versionXxx = 值」的赋值行：注释里也会出现 versionCode 字样，
+          # 直接 grep -m1 会把注释里的数字一起拼进来（实测会得到 2462432385242 这种怪值）。
+          VER=$(sed -nE 's/^[[:space:]]*versionName[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' app/build.gradle.kts | head -1)
+          CODE=$(sed -nE 's/^[[:space:]]*versionCode[[:space:]]*=[[:space:]]*([0-9]+).*/\1/p' app/build.gradle.kts | head -1)
+          echo "准备发布：versionName=$VER versionCode=$CODE"
+          # 2) 不许发既有的 tag（会覆盖旧产物，也可能把 tag 指错提交）
+          if git rev-parse -q --verify "refs/tags/v$VER" >/dev/null; then
+            echo "::error::tag v$VER 已存在。发版前必须把 app/build.gradle.kts 的版本号升上去。"
+            exit 1
+          fi
+          # 3) versionCode 必须严格大于所有既有 tag，否则手机上装不上（无法覆盖安装）
+          MAX=0
+          for t in $(git tag -l 'v*'); do
+            c=$(git show "$t:app/build.gradle.kts" 2>/dev/null | sed -nE 's/^[[:space:]]*versionCode[[:space:]]*=[[:space:]]*([0-9]+).*/\1/p' | head -1)
+            [ -n "$c" ] && [ "$c" -gt "$MAX" ] && MAX=$c
+          done
+          echo "历史最大 versionCode = $MAX，本次 = $CODE"
+          if [ "$CODE" -le "$MAX" ]; then
+            echo "::error::versionCode $CODE 不大于历史最大 $MAX，会导致无法覆盖安装。"
+            exit 1
+          fi
+          echo "✓ 版本号校验通过"
+
       - name: 静态检查
         run: gradle :core:detekt --console=plain
 

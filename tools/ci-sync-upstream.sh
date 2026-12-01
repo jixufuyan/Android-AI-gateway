@@ -145,6 +145,37 @@ if [ -f tools/mod-guards.txt ]; then
   log "补丁全部存活"
 fi
 
+# ---------- 4.5 版本号守卫 ----------
+# 工具链文件冲突时一律 --ours，所以 app/build.gradle.kts 的 versionName 理论上不会被上游覆盖。
+# 但这条假设一旦被违反（脚本改逻辑、文件被重命名、上游把版本号挪到别处），
+# 结果就是自动构建出一个版本号错误的包，而且不会报任何错——正是 v2.38.5 那次的情况：
+# tag 名 2.38.5、tag 里写的是 2.39.3，产物却是 2.38.5。
+# 所以每次合并后显式核对，宁可放弃合并也不让错版本流到下一次自动构建。
+log "核对版本号"
+VNAME=$(sed -nE 's/^[[:space:]]*versionName[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' app/build.gradle.kts | head -1)
+VCODE=$(sed -nE 's/^[[:space:]]*versionCode[[:space:]]*=[[:space:]]*([0-9]+).*/\1/p' app/build.gradle.kts | head -1)
+BEFORE_VNAME=$(git show "${BEFORE}:app/build.gradle.kts" 2>/dev/null \
+  | sed -nE 's/^[[:space:]]*versionName[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' | head -1)
+if [ -z "$VNAME" ] || [ -z "$VCODE" ]; then
+  warn "读不到版本号（versionName='$VNAME' versionCode='$VCODE'）"
+  git merge --abort 2>/dev/null || git reset --hard "$BEFORE"
+  put "SYNC_RESULT=guard-lost"
+  put "SYNC_CONFLICTS<<CONFLICT_EOF"
+  printf 'app/build.gradle.kts（版本号读不到）\n' >> "$OUT"
+  put "CONFLICT_EOF"
+  die "版本号守卫未通过" 78
+fi
+if [ "$VNAME" != "$BEFORE_VNAME" ]; then
+  warn "合并把版本号改了：$BEFORE_VNAME → $VNAME"
+  git merge --abort 2>/dev/null || git reset --hard "$BEFORE"
+  put "SYNC_RESULT=guard-lost"
+  put "SYNC_CONFLICTS<<CONFLICT_EOF"
+  printf 'app/build.gradle.kts（合并不应改动版本号：%s → %s）\n' "$BEFORE_VNAME" "$VNAME" >> "$OUT"
+  put "CONFLICT_EOF"
+  die "版本号守卫未通过" 78
+fi
+log "版本号未变：$VNAME ($VCODE)"
+
 # ---------- 5. 提交 ----------
 git -c user.name="github-actions[bot]" \
     -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \

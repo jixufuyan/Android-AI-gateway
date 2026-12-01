@@ -165,7 +165,7 @@ base64 release.keystore | tr -d '\n' > keystore.b64
 4. 提交 "chore(sync): 自动同步上游 xxxxxxx"
 5. 推回 ide
 6. detekt + 单测 + assembleRelease
-7. 发 Release（tag: v2.39.3-auto）
+7. 发 Release（tag: v2.38.6-auto）
 ```
 
 ### 被拦住时

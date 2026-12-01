@@ -125,7 +125,7 @@ Actions → **Auto Sync Upstream & Build** → **Run workflow**：
 5. 提交 chore(sync): 自动同步上游 xxxxxxx
 6. 推回 ide
 7. detekt + 单测 + assembleRelease
-8. 发 Release（tag: v2.39.3-auto）
+8. 发 Release（tag: v2.38.6-auto）
 ```
 
 ### 被拦住时

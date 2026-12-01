@@ -175,7 +175,7 @@ curl -X POST \
 ✓ 发 Release（仅 release 包）    ← 这次会真的发
 ```
 
-产物名字会变成 `ai-gateway-2.39.3-release.apk`（不再是 `-debug`）。
+产物名字会变成 `ai-gateway-2.38.6-release.apk`（不再是 `-debug`）。
 
 ---
 
@@ -240,7 +240,7 @@ detekt + 单测
    ↓
 assembleRelease（用你的签名）
    ↓
-自动发 Release（tag: v2.39.3-auto）
+自动发 Release（tag: v2.38.6-auto）
    ↓
 你从 Releases 页面直接下载装上
 ```
