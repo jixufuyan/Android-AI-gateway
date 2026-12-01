@@ -38,12 +38,41 @@ jobs:
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
-          cat > keystore.properties <<EOF
-          storeFile=$GITHUB_WORKSPACE/release.keystore
-          storePassword=$KEYSTORE_PASSWORD
-          keyAlias=$KEY_ALIAS
-          keyPassword=$KEY_PASSWORD
-          EOF
+          # Java 的 Properties.load(InputStream) 按 ISO-8859-1 解码，直接把中文别名
+          # 写进 properties 会变成乱码（"浅末年代_" → "æµæ«å¹´ä»£_"），
+          # 打包时报 KeytoolException: No key with alias ... found in keystore。
+          # 解决：别名里所有非 ASCII 字符写成 \uXXXX 转义，Java 能正确还原。
+          python3 <<'PY'
+          import os
+          alias = os.environ['KEY_ALIAS']
+          esc = ''.join(
+              c if ord(c) < 128 else '\\u%04X' % ord(c)
+              for c in alias
+          )
+          lines = [
+              'storeFile=%s/release.keystore' % os.environ['GITHUB_WORKSPACE'],
+              'storePassword=%s' % os.environ['KEYSTORE_PASSWORD'],
+              'keyAlias=%s' % esc,
+              'keyPassword=%s' % os.environ['KEY_PASSWORD'],
+          ]
+          open('keystore.properties', 'w', encoding='latin-1').write('\n'.join(lines) + '\n')
+          print('keystore.properties 已生成，keyAlias =', esc)
+          PY
+
+      - name: 验证签名配置可读
+        run: |
+          # 提前用 keytool 确认别名能被认出来，失败就立刻停，别等打包 2 分钟才报错
+          ALIAS=$(grep '^keyAlias=' keystore.properties | cut -d= -f2-)
+          PASS=$(grep '^storePassword=' keystore.properties | cut -d= -f2-)
+          echo "检查别名：$ALIAS"
+          if keytool -list -keystore "$GITHUB_WORKSPACE/release.keystore" -storepass "$PASS" 2>/dev/null \
+             | grep -qF "$(printf '%b' "$ALIAS")"; then
+            echo "✓ 别名在 keystore 里找到"
+          else
+            echo "::error::keystore 里找不到别名（可能是中文编码问题）"
+            keytool -list -keystore "$GITHUB_WORKSPACE/release.keystore" -storepass "$PASS" 2>&1 | head -20
+            exit 1
+          fi
 
       - name: 静态检查
         run: gradle :core:detekt --console=plain
