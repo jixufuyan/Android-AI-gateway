@@ -399,17 +399,22 @@ private fun EditorialSwitchRow(
     }
 }
 
-/** 外观主题条目的元信息：当前模式 + 是否自定义金色。 */
+/** 外观主题条目的元信息：当前风格 + 明暗模式。 */
 private fun appearanceMeta(state: AppUiState): String {
     val mode = when (state.themeMode) {
         dev.aigw.app.ui.theme.ThemeMode.Light -> "浅色"
         dev.aigw.app.ui.theme.ThemeMode.Dark -> "深色"
         dev.aigw.app.ui.theme.ThemeMode.System -> "自动"
     }
-    // 与 AppearanceStore 的默认值比较，而不是写死旧金色：换主题色时这里不用再改。
+    // 三项都要：界面风格（上游 Miuix）+ 明暗模式 + 品牌色（本 fork 的默认值比较，
+    // 不写死旧金色，换主题色时这里不用再改）。
+    val style = when (state.uiStyle) {
+        dev.aigw.app.ui.theme.UiStyle.Miuix -> "Miuix"
+        dev.aigw.app.ui.theme.UiStyle.Default -> "默认"
+    }
     val customGold = formatHex(state.goldStart) != AppearanceStore.DEFAULT_GOLD_START ||
         formatHex(state.goldEnd) != AppearanceStore.DEFAULT_GOLD_END
-    return mode + " · " + (if (customGold) formatHex(state.goldStart) else "默认品牌色")
+    return style + " · " + mode + " · " + (if (customGold) formatHex(state.goldStart) else "默认品牌色")
 }
 
 private fun appVersion(context: android.content.Context): String = runCatching {

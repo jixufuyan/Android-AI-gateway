@@ -130,6 +130,9 @@ import dev.aigw.app.ui.providers.ProviderUiRegistry
 import dev.aigw.app.ui.theme.AiGatewayTheme
 import dev.aigw.app.ui.theme.AppColors
 import dev.aigw.app.ui.theme.LocalAppColors
+import dev.aigw.app.ui.theme.UiStyle
+import top.yukonga.miuix.kmp.basic.NavigationBarDefaults
+import top.yukonga.miuix.kmp.basic.NavigationBarItem
 
 class MainActivity : ComponentActivity() {
 
@@ -155,6 +158,7 @@ class MainActivity : ComponentActivity() {
                 themeMode = state.themeMode,
                 appColors = AppColors(state.goldStart, state.goldEnd),
                 backgroundOverride = state.backgroundOverride,
+                uiStyle = state.uiStyle,
             ) {
                 AppRoot(vm, state)
             }
@@ -240,13 +244,16 @@ private fun AppRoot(viewModel: AppViewModel, state: AppUiState) {
     // 返回时 LazyColumn 像素偏移不变，卡片会被底栏遮半截（真实踩过）。
     // 所以内容 padding 恒按「底栏可见」计算，隐藏期间多出的留白被二级页盖住，不可见。
     val showBottomBar = subPage == null
-    CompositionLocalProvider(LocalBottomContentPadding provides if (state.floatingNavBar) 78.dp else 0.dp) {
+    // Miuix 风格自带 HyperOS 底栏，不再叠加悬浮玻璃栏（那套是为黑金风格做的）
+    val miuix = state.uiStyle == UiStyle.Miuix
+    val floatingNav = state.floatingNavBar && !miuix
+    CompositionLocalProvider(LocalBottomContentPadding provides if (floatingNav) 78.dp else 0.dp) {
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         snackbarHost = { SnackbarHost(snackbarHostState) },
         // 悬浮底栏时让内容铺到屏幕底部，由导航栏自己层叠在上面；
         // 同时给内容区留出底栏高度，避免最后一屏内容被玻璃盖住。
-        contentWindowInsets = if (state.floatingNavBar) WindowInsets(0) else ScaffoldDefaults.contentWindowInsets,
+        contentWindowInsets = if (floatingNav) WindowInsets(0) else ScaffoldDefaults.contentWindowInsets,
         bottomBar = {
             // 二级页隐藏底栏：淡出/淡入跟随二级页滑入滑出（不直接移除），
             // 过渡期间不会露出主页面底部的空白；主页面布局已冻结
@@ -256,8 +263,14 @@ private fun AppRoot(viewModel: AppViewModel, state: AppUiState) {
                 enter = fadeIn(tween(200)),
                 exit = fadeOut(tween(200)),
             ) {
-                if (state.floatingNavBar) {
+                if (floatingNav) {
                     FloatingNavBar(tab, subPage, hazeState, onSelect = { item ->
+                        subPage = null
+                        tab = item
+                        if (item == Tab.Models) viewModel.ensureModelsLoaded()
+                    })
+                } else if (miuix) {
+                    MiuixNavBar(tab, subPage, onSelect = { item ->
                         subPage = null
                         tab = item
                         if (item == Tab.Models) viewModel.ensureModelsLoaded()
@@ -286,7 +299,7 @@ private fun AppRoot(viewModel: AppViewModel, state: AppUiState) {
                 // 悬浮底栏时内容**铺满全屏**，不因 insets 向上抬：
                 // 否则底栏背后是一片空白背景，玻璃无像素可采样，看起来就是完全没模糊。
                 .then(
-                    if (state.floatingNavBar) {
+                    if (floatingNav) {
                         Modifier.hazeSource(hazeState)
                     } else {
                         Modifier.padding(bottom = boxBottom)
@@ -497,6 +510,31 @@ private fun AppRoot(viewModel: AppViewModel, state: AppUiState) {
                 }) { Text("稍后") }
             },
         )
+    }
+}
+
+/**
+ * Miuix 风格的底栏：HyperOS 的图标 + 文字，选中项加粗并换成强调色。
+ *
+ * 不只换色：HyperOS 底栏带顶部细分隔线、图标更大，选中态用强调色而非金色。
+ */
+@Composable
+private fun MiuixNavBar(tab: Tab, subPage: SubPage?, onSelect: (Tab) -> Unit) {
+    val primary = MaterialTheme.colorScheme.primary
+    val unselected = MaterialTheme.colorScheme.onSurfaceVariant
+    top.yukonga.miuix.kmp.basic.NavigationBar {
+        Tab.entries.forEach { item ->
+            NavigationBarItem(
+                selected = subPage == null && tab == item,
+                onClick = { onSelect(item) },
+                icon = item.icon,
+                label = item.label,
+                colors = NavigationBarDefaults.navigationBarItemColors(
+                    unselectedContentColor = unselected,
+                    selectedContentColor = primary,
+                ),
+            )
+        }
     }
 }
 

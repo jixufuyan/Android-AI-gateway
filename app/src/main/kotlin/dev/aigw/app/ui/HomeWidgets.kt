@@ -66,6 +66,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.aigw.app.ui.theme.DeepInk
 import dev.aigw.app.ui.theme.LocalAppColors
+import dev.aigw.app.ui.theme.LocalUiStyle
+import dev.aigw.app.ui.theme.UiStyle
 import dev.aigw.core.usage.UsageStats
 import dev.aigw.core.util.startOfDay
 import java.text.SimpleDateFormat
@@ -585,12 +587,21 @@ internal fun HomeMetricsWidget(
 
 @Composable
 private fun Tile(modifier: Modifier, label: String, content: @Composable ColumnScope.() -> Unit) {
+    val miuix = LocalUiStyle.current == UiStyle.Miuix
     Column(
         modifier = modifier
             .height(92.dp)
             .clip(MaterialTheme.shapes.large)
             .background(MaterialTheme.colorScheme.surface)
-            .border(1.dp, MaterialTheme.colorScheme.outline, MaterialTheme.shapes.large)
+            // Miuix 风格不画外描边（HyperOS 卡片靠留白分层），默认风格保留 1dp 发丝边。
+            // 内边距/行距沿用本 fork 压缩后的 10/5——卡片高度是 92dp，按原版 12/6 会顶掉数字行。
+            .then(
+                if (miuix) {
+                    Modifier
+                } else {
+                    Modifier.border(1.dp, MaterialTheme.colorScheme.outline, MaterialTheme.shapes.large)
+                },
+            )
             .padding(10.dp),
         verticalArrangement = Arrangement.spacedBy(5.dp),
     ) {
