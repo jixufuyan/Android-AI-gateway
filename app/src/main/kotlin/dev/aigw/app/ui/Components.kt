@@ -247,45 +247,27 @@ fun SectionCard(
     }
 }
 
-/**
- * 全局统一的滑动开关。
- *
- * Material3 默认拿 `outline` 当作「关闭态圆点」色，而本项目亮色主题的 `outline` 是
- * #ECECF0 的发丝线色——圆点几乎糊在轨道上，一眼看不出开关是关着的。
- * 这里把关闭态的圆点/描边统一压到 onSurfaceVariant（亮色 #8A8F99、深色同值），
- * 两种主题下都清楚；所有设置页（含二级页）都用它，避免各页各写一套颜色。
- */
-@Composable
-fun AppSwitch(
-    checked: Boolean,
-    onCheckedChange: ((Boolean) -> Unit)?,
-    modifier: Modifier = Modifier,
-    enabled: Boolean = true,
-    colors: SwitchColors = appSwitchColors(),
-) {
-    // 必须写全限定名：本文件里 Switch( 会被批量替换成 AppSwitch(，写成裸调用会自己调自己
-    androidx.compose.material3.Switch(
-        checked = checked,
-        onCheckedChange = onCheckedChange,
-        modifier = modifier,
-        enabled = enabled,
-        colors = colors,
-    )
-}
-
 /** [AppSwitch] 的配色：只把「关闭态」调深，开启态仍走主题主色。 */
 @Composable
 fun appSwitchColors(): SwitchColors {
     val scheme = MaterialTheme.colorScheme
     return SwitchDefaults.colors(
-        // 关闭：圆点中灰、轨道描边可见
-        uncheckedThumbColor = scheme.onSurfaceVariant,
+        // 关闭态最容易被忽略的组合是「白卡片 + 浅灰轨道 + 浅灰圆点」：
+        // 圆点和轨道都接近背景，等于看不见开关在哪。三处一起加深。
+        //
+        // ⚠️ 描边千万不能用 colorScheme.outline：本项目亮色主题的 outline 是
+        // HairlineBorder #ECECF0（发丝线色），画在 #F0F1F3 轨道上几乎不可见，
+        // 等于把「勾勒边界」这件事做成了透明的。这里改用 onSurfaceVariant（#8A8F99）。
+        //  · 圆点 onSurface（亮色 #1F2329，近黑）——它必须最跳
+        //  · 轨道 surfaceVariant（#F0F1F3）
+        //  · 描边 onSurfaceVariant（#8A8F99）——勾出轨道边界
+        uncheckedThumbColor = scheme.onSurface,
         uncheckedTrackColor = scheme.surfaceVariant,
-        uncheckedBorderColor = scheme.onSurfaceVariant.copy(alpha = 0.45f),
-        // 关闭 + 禁用：保留层次但不再发白
-        disabledUncheckedThumbColor = scheme.onSurfaceVariant.copy(alpha = 0.38f),
-        disabledUncheckedTrackColor = scheme.surfaceVariant,
-        disabledUncheckedBorderColor = scheme.onSurfaceVariant.copy(alpha = 0.18f),
+        uncheckedBorderColor = scheme.onSurfaceVariant,
+        // 关闭 + 禁用：保留层次但明显比可用态弱，避免误以为能点
+        disabledUncheckedThumbColor = scheme.onSurfaceVariant.copy(alpha = 0.55f),
+        disabledUncheckedTrackColor = scheme.surfaceVariant.copy(alpha = 0.6f),
+        disabledUncheckedBorderColor = scheme.onSurfaceVariant.copy(alpha = 0.5f),
     )
 }
 
@@ -615,10 +597,18 @@ fun ChoiceChip(
 }
 
 /**
- * 开关。
+ * 全局统一的滑动开关：**这是全应用唯一入口，不许再出现第二份**。
  *
- * 默认风格用 Material3 开关；Miuix 风格换成 HyperOS 的胶囊开关（带拖动手势与回弹）。
- * 两套签名一致，所以全应用的开关都只写这一处。
+ * 默认风格走 Material3；Miuix 风格换成 HyperOS 胶囊开关。两套签名必须保持一致。
+ *
+ * ⚠️ 历史坑（已复发过一次）：合并上游时上游也带了一份同名 [AppSwitch]
+ * （只多了 Miuix 分支、没有 colors 参数），两份同时存在不会报错——
+ * Kotlin 重载解析会挑参数更少的那份，于是下面这套关闭态配色**静默失效**，
+ * 界面又变回「圆点糊在轨道上看不清」。改动这个函数时务必确认库里只有一份定义。
+ *
+ * Material3 默认拿 `outline` 当作「关闭态圆点」色，而本项目亮色主题的 `outline` 是
+ * #ECECF0 的发丝线色——圆点几乎糊在轨道上，一眼看不出开关是关着的。
+ * 配色见 [appSwitchColors]。
  */
 @Composable
 fun AppSwitch(
@@ -626,8 +616,11 @@ fun AppSwitch(
     onCheckedChange: ((Boolean) -> Unit)?,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
+    colors: SwitchColors = appSwitchColors(),
 ) {
     if (LocalUiStyle.current == UiStyle.Miuix) {
+        // Miuix 胶囊开关自带拖动手势与回弹，配色由它自己的规格决定，
+        // 不接 Material 的 SwitchColors（调用方传了也只作用于默认风格）。
         top.yukonga.miuix.kmp.basic.Switch(
             checked = checked,
             onCheckedChange = onCheckedChange,
@@ -635,11 +628,13 @@ fun AppSwitch(
             enabled = enabled,
         )
     } else {
+        // 必须写全限定名：本文件里 Switch( 会被批量替换成 AppSwitch(，写成裸调用会自己调自己
         androidx.compose.material3.Switch(
             checked = checked,
             onCheckedChange = onCheckedChange,
             modifier = modifier,
             enabled = enabled,
+            colors = colors,
         )
     }
 }

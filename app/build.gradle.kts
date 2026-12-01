@@ -39,8 +39,8 @@ android {
         // 本次合并上游后顺延为 2.38.6。
         // versionCode 取 246 而不是 243：v2.38.5 这个 tag 实际指向 versionCode 242，
         // 本地历史上还出现过 239~243 的滚动号，取 246 保证严格单调、能覆盖安装。
-        versionCode = 247
-        versionName = "2.38.7"
+        versionCode = 248
+        versionName = "2.38.8"
     }
 
     buildFeatures {

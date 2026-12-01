@@ -67,4 +67,34 @@ if [ "$MISS" -gt 0 ] || [ "$MISSING_FILE" -gt 0 ]; then
   exit 1
 fi
 printf '\033[1;32m守卫清单与源码全部一致\033[0m\n'
+
+# ---------- 唯一性守卫 ----------
+# 「特征串存在」检查不出「同一个组件被复制成两份」——两份都含特征串，全都算命中，
+# 但 Kotlin 重载解析可能挑到参数更少的那份，我们的配色就静默失效了（真实发生过：
+# 合并上游后 Components.kt 出现过两个 AppSwitch，关闭态圆点又变回看不清）。
+echo
+echo "== 唯一性守卫 =="
+DUP_FAIL=0
+while IFS='|' read -r dfile dname; do
+  case "$dfile" in ''|'#'*) continue ;; esac
+  n=$(grep -c "fun $dname(" "$ROOT/$dfile" 2>/dev/null || true)
+  n=${n:-0}
+  if [ "$n" -ne 1 ]; then
+    echo "  ✗ $dname 在 $dfile 里有 $n 份定义（必须恰好 1 份）"
+    DUP_FAIL=$((DUP_FAIL + 1))
+  else
+    echo "  ✓ $dname 唯一"
+  fi
+done <<'DUP_EOF'
+app/src/main/kotlin/dev/aigw/app/ui/Components.kt|AppSwitch
+app/src/main/kotlin/dev/aigw/app/ui/Components.kt|AppTextField
+DUP_EOF
+
+if [ "$DUP_FAIL" -gt 0 ]; then
+  echo
+  echo "唯一性守卫未通过：$DUP_FAIL 个组件被重复定义"
+  exit 1
+fi
+echo "  全部唯一"
+
 exit 0
