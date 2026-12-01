@@ -34,8 +34,13 @@ android {
         applicationId = "dev.aigw.app"
         minSdk = 26
         targetSdk = 36
-        versionCode = 242
-        versionName = "2.39.3"
+        // 版本号策略：跟随上游主线的 patch 序列，不回退、也不另起大版本。
+        // 上游已发 2.38.5（源码 2.38.5 / 235），本 fork 当前发布线是 2.38.5（242），
+        // 本次合并上游后顺延为 2.38.6。
+        // versionCode 取 246 而不是 243：v2.38.5 这个 tag 实际指向 versionCode 242，
+        // 本地历史上还出现过 239~243 的滚动号，取 246 保证严格单调、能覆盖安装。
+        versionCode = 246
+        versionName = "2.38.6"
     }
 
     buildFeatures {
