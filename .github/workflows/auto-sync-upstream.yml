@@ -98,7 +98,7 @@ jobs:
             echo "- 合并数：${{ steps.sync.outputs.SYNC_COUNT }}"
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: 有冲突 → 建 Issue 提醒
+      - name: 有冲突 → 写汇总并尝试建 Issue 提醒
         if: |
           steps.sync.outputs.SYNC_RESULT == 'conflict' ||
           steps.sync.outputs.SYNC_RESULT == 'guard-lost'
@@ -140,21 +140,36 @@ jobs:
               `> 由自动同步工作流创建 · [查看本次运行](${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId})`,
             ].join('\n');
 
-            const existing = await github.rest.issues.listForRepo({
-              owner: context.repo.owner, repo: context.repo.repo,
-              state: 'open', labels: 'upstream-sync',
-            });
-            const dup = existing.data.find(i => i.title === title);
-            if (dup) {
-              await github.rest.issues.createComment({
+            // 汇总写到 Step Summary：这一步无论如何都要成立，不能因为 Issues 不可用而失败。
+            // 之前仓库关了 Issues，create/list 抛 HttpError，导致「有冲突 → 建 Issue」这步
+            // 必然 failure，整个 sync job 红掉、build 被 skip——真正的冲突信息反而被淹没。
+            await core.summary
+              .addHeading(title, 2)
+              .addRaw(body)
+              .write();
+
+            // 建 Issue 只是锦上添花：仓库没开 Issues、或 token 无 issues 权限时跳过，不抛错。
+            try {
+              const existing = await github.rest.issues.listForRepo({
                 owner: context.repo.owner, repo: context.repo.repo,
-                issue_number: dup.number, body,
+                state: 'open', labels: 'upstream-sync',
               });
-            } else {
-              await github.rest.issues.create({
-                owner: context.repo.owner, repo: context.repo.repo,
-                title, body, labels: ['upstream-sync'],
-              });
+              const dup = existing.data.find(i => i.title === title);
+              if (dup) {
+                await github.rest.issues.createComment({
+                  owner: context.repo.owner, repo: context.repo.repo,
+                  issue_number: dup.number, body,
+                });
+                core.info(`已在该 Issue 下追加评论：#${dup.number}`);
+              } else {
+                const created = await github.rest.issues.create({
+                  owner: context.repo.owner, repo: context.repo.repo,
+                  title, body, labels: ['upstream-sync'],
+                });
+                core.info(`已新建 Issue：#${created.data.number}`);
+              }
+            } catch (e) {
+              core.warning(`Issues 不可用，已跳过 Issue 提醒（冲突清单见本步骤 Summary）：${e.message}`);
             }
 
       - name: 推送合并结果
@@ -172,20 +187,25 @@ jobs:
         uses: actions/github-script@v8
         with:
           script: |
-            const open = await github.rest.issues.listForRepo({
-              owner: context.repo.owner, repo: context.repo.repo,
-              state: 'open', labels: 'upstream-sync',
-            });
-            for (const i of open.data) {
-              await github.rest.issues.createComment({
+            // 同「建 Issue」那步：Issues 可能被仓库关掉，任何 404/410 都不该拖红 job。
+            try {
+              const open = await github.rest.issues.listForRepo({
                 owner: context.repo.owner, repo: context.repo.repo,
-                issue_number: i.number,
-                body: '✅ 本次同步成功，自动关闭。',
+                state: 'open', labels: 'upstream-sync',
               });
-              await github.rest.issues.update({
-                owner: context.repo.owner, repo: context.repo.repo,
-                issue_number: i.number, state: 'closed',
-              });
+              for (const i of open.data) {
+                await github.rest.issues.createComment({
+                  owner: context.repo.owner, repo: context.repo.repo,
+                  issue_number: i.number,
+                  body: '✅ 本次同步成功，自动关闭。',
+                });
+                await github.rest.issues.update({
+                  owner: context.repo.owner, repo: context.repo.repo,
+                  issue_number: i.number, state: 'closed',
+                });
+              }
+            } catch (e) {
+              core.warning(`Issues 不可用，跳过关闭动作：${e.message}`);
             }
 
   # ============================================================
