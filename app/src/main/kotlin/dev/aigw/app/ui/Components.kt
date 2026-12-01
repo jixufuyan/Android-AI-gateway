@@ -247,6 +247,17 @@ fun SectionCard(
     }
 }
 
+/**
+ * 关闭态圆点的颜色：中灰。
+ *
+ * 取值在两难之间取的折中：
+ *  · 太浅（原来的 #ECECF0）圆点糊在轨道上，看不出开关在哪
+ *  · 太深（onSurface 的 #1F2329）在白卡片上像「已开启」，也和开启态的主色蓝对着看更混淆
+ * #5F6672 对 #F0F1F3 轨道的对比度约 4.9:1，仍高于 WCAG 对图形元素的 3:1 下限，
+ * 关闭态一眼可见，同时比深灰更柔和，与开启态的主色蓝层次分明。
+ */
+private val UncheckedThumb = Color(0xFF5F6672)
+
 /** [AppSwitch] 的配色：只把「关闭态」调深，开启态仍走主题主色。 */
 @Composable
 fun appSwitchColors(): SwitchColors {
@@ -258,10 +269,11 @@ fun appSwitchColors(): SwitchColors {
         // ⚠️ 描边千万不能用 colorScheme.outline：本项目亮色主题的 outline 是
         // HairlineBorder #ECECF0（发丝线色），画在 #F0F1F3 轨道上几乎不可见，
         // 等于把「勾勒边界」这件事做成了透明的。这里改用 onSurfaceVariant（#8A8F99）。
-        //  · 圆点 onSurface（亮色 #1F2329，近黑）——它必须最跳
+        //  · 圆点用中灰 #5F6672（不用 onSurface 的 #1F2329 近黑——那在白卡片上太重，
+        //    像开启态；也不用太浅的灰，户外强光下会糊掉）
         //  · 轨道 surfaceVariant（#F0F1F3）
         //  · 描边 onSurfaceVariant（#8A8F99）——勾出轨道边界
-        uncheckedThumbColor = scheme.onSurface,
+        uncheckedThumbColor = UncheckedThumb,
         uncheckedTrackColor = scheme.surfaceVariant,
         uncheckedBorderColor = scheme.onSurfaceVariant,
         // 关闭 + 禁用：保留层次但明显比可用态弱，避免误以为能点
