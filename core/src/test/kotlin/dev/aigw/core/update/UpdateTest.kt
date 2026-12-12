@@ -77,7 +77,13 @@ class ApkDownloaderTest {
     private val payload = ByteArray(1_500_000) { (it * 31 % 251).toByte() }
 
     private val server = object : NanoHTTPD("127.0.0.1", 0) {
-        var rangeRequests = 0
+        /**
+         * 已收到的 Range 请求数。
+         *
+         * <p><b>必须原子</b>：下面把服务器改成了多线程处理，4 个下载线程会并发打进来，
+         * 普通 Int 的 `++` 会丢计数，导致「至少 4 段」这条断言随机失败。</p>
+         */
+        val rangeRequests = java.util.concurrent.atomic.AtomicInteger()
         override fun serve(session: IHTTPSession): Response {
             if (session.uri.contains("missing")) {
                 return newFixedLengthResponse(Response.Status.NOT_FOUND, "text/plain", "not found")
@@ -92,7 +98,7 @@ class ApkDownloaderTest {
                 return response
             }
             val range = session.headers["range"]
-            if (range != null) rangeRequests++
+            if (range != null) rangeRequests.incrementAndGet()
             val total = payload.size.toLong()
             if (range == null || !range.startsWith("bytes=")) {
                 return newFixedLengthResponse(
@@ -122,7 +128,35 @@ class ApkDownloaderTest {
         server.stop()
     }
 
+    /**
+     * 让测试服务器并发处理请求。
+     *
+     * <p>NanoHTTPD 默认用 [fi.iki.elonen.NanoHTTPD.DefaultAsyncRunner]（单线程），
+     * 而下载器会并发发起 4 个 Range 请求。单线程服务器在高负载的 CI 上会排队甚至超时，
+     * 于是 `rangeRequests >= 4` 随机失败（本地十次全过、CI 十次挂两次就是这个原因）。</p>
+     */
+    private fun useConcurrentRunner(target: NanoHTTPD) {
+        target.setAsyncRunner(object : NanoHTTPD.AsyncRunner {
+            private val pool = java.util.concurrent.Executors.newFixedThreadPool(8)
+            private val running = java.util.concurrent.atomic.AtomicInteger()
+
+            override fun closed(client: NanoHTTPD.ClientHandler) {
+                running.decrementAndGet()
+            }
+
+            override fun exec(client: NanoHTTPD.ClientHandler) {
+                running.incrementAndGet()
+                pool.submit { client.run() }
+            }
+
+            override fun closeAll() {
+                pool.shutdownNow()
+            }
+        })
+    }
+
     private fun start(): String {
+        useConcurrentRunner(server)
         server.start(NanoHTTPD.SOCKET_READ_TIMEOUT, true)
         return "http://127.0.0.1:${server.listeningPort}/app.apk"
     }
@@ -154,13 +188,14 @@ class ApkDownloaderTest {
         )
         assertEquals(payload.size.toLong(), result.bytes)
         assertEquals(4, result.threads)
-        assertTrue(server.rangeRequests >= 4, "应发起多段 Range 请求，实际 ${server.rangeRequests}")
+        assertTrue(server.rangeRequests.get() >= 4, "应发起多段 Range 请求，实际 ${server.rangeRequests.get()}")
         assertContentEquals(payload, target.readBytes())
         assertNotNull(progress.lastOrNull())
     }
 
     @Test
     fun `线路返回 404 时抛出而不是静默成功`() {
+        useConcurrentRunner(server)
         server.start(NanoHTTPD.SOCKET_READ_TIMEOUT, true)
         val target = File.createTempFile("aigw-apk", ".bin").apply { deleteOnExit() }
         val thrown = runCatching {
