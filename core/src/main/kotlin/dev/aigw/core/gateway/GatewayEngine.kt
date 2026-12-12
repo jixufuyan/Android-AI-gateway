@@ -7,6 +7,7 @@ import dev.aigw.core.pool.AccountStatus
 import dev.aigw.core.pool.AccountTransfer
 import dev.aigw.core.pool.PoolSummary
 import dev.aigw.core.provider.ACTION_CHECKIN
+import dev.aigw.core.provider.WebCheckinBridge
 import dev.aigw.core.provider.AuthKind
 import dev.aigw.core.provider.CreditInfo
 import dev.aigw.core.provider.DeviceAuthPoll
@@ -350,7 +351,21 @@ class GatewayEngine(
         },
         onLog = { log(it) },
         onVerbose = { tag, text -> logVerbose(tag, text) },
+        // 由 app 层在启动时通过 [webCheckin] 注入真实实现（core 没有 Context）。
+        webCheckin = { providerId, rootUrl, token, deviceId ->
+            webCheckin.solveCaptcha(providerId, rootUrl, token, deviceId)
+        },
     )
+
+    /**
+     * 需要 WebView 才能拿到的验证码产物（小浣熊的阿里云 TRACELESS）。
+     *
+     * <p>core 模块不能创建窗口，所以由 app 层在进程启动时赋值：
+     * [dev.aigw.app.ui.RaccoonCaptchaRunner.solve] 的适配器。
+     * 未赋值时走 [WebCheckinBridge.NONE]，provider 会退回纯 HTTP 并如实报失败。</p>
+     */
+    @Volatile
+    var webCheckin: WebCheckinBridge = WebCheckinBridge.NONE
 
     /** 账号池发生变化（登录成功、导入等）时回调，供 UI 刷新。 */
     var onAccountsChanged: (() -> Unit)? = null
