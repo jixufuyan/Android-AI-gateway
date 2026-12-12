@@ -15,4 +15,12 @@ class ProviderHooks(
     val onLog: (String) -> Unit = {},
     /** 详细日志：provider 上报真实发给上游的内容（如 Antigravity 的 envelope），仅开启详细日志时生效。 */
     val onVerbose: (tag: String, text: String) -> Unit = { _, _ -> },
+    /**
+     * 需要 WebView 才能拿到的验证码产物（小浣熊的阿里云 TRACELESS）。
+     *
+     * <p>core 模块没有 Context 启动窗口，所以由 app 层实现这个桥。
+     * 未接实现时（单元测试 / 无 UI 环境）退回 [WebCheckinBridge.NONE]，
+     * provider 会退回纯 HTTP 路径并如实报失败。</p>
+     */
+    val webCheckin: WebCheckinBridge = WebCheckinBridge.NONE,
 )
