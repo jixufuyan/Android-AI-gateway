@@ -463,6 +463,87 @@ class RaccoonProvider(
     private fun checkin(account: ProviderAccount): ProviderActionResult {
         val credential = parse(account) ?: return ProviderActionResult.failure("凭证无法解析")
         return try {
+            // ① 官方两步 daily-claim 优先（prepare → claim），这才是真实签到接口。
+            val claimed = dailyClaim(credential, account)
+            if (claimed != null) return claimed
+            // ② 走不通（400 = 缺 captcha_param）时退回 setting_info 快路径，尽力而为。
+            return settingInfoCheckin(credential)
+        } catch (e: Exception) {
+            ProviderActionResult.failure(e.message ?: "签到失败")
+        }
+    }
+
+    /**
+     * 官方两步签到：`daily-claim/prepare` → `daily-claim`。
+     *
+     * <p>返回 null 表示「这条路走不通，交给调用方换别的」；返回非 null 就是最终结论。</p>
+     *
+     * <p>{@code captcha_param} 是阿里云 TRACELESS 的产物，纯 HTTP 算不出来。
+     * 先试不带它提交，HTTP 400 说明确实需要验证码 —— 这时通过
+     * [ProviderHooks.webCheckin] 让 app 层起一个悬浮 WebView 去拿。</p>
+     */
+    private fun dailyClaim(credential: Credential, account: ProviderAccount): ProviderActionResult? {
+        val prepareBody = httpPostJson(
+            "$host$PATH_DAILY_CLAIM_PREPARE", "{}", appHeaders(credential, account),
+        ).second
+        val prepare = runCatching { JsonParser.parseString(prepareBody).asJsonObject }.getOrNull()
+            ?: return null
+        val claimToken = prepare.objOrNull("data")?.stringOrNull("claim_token").orEmpty()
+        if (claimToken.isEmpty()) return null
+
+        // 第一次提交：不带 captcha_param
+        var body = JsonObject().apply { addProperty("claim_token", claimToken) }
+        val (status1, text1) = httpPostJson(
+            "$host$PATH_DAILY_CLAIM", body.toString(), appHeaders(credential, account),
+        )
+        if (status1 in 200..299) return interpretClaim(text1)
+
+        // 400/403 基本就是缺 captcha_param —— 去 WebView 拿
+        if (status1 == 400 || status1 == 403) {
+            val param = hooks.webCheckin.solveCaptcha(
+                providerId = ID,
+                rootUrl = host,
+                token = credential.accessToken,
+                deviceId = account.uid,
+            )
+            if (param.isNullOrEmpty()) {
+                return ProviderActionResult.failure(
+                    "签到需要人机验证（captcha_param），WebView 未能完成验证（HTTP $status1）",
+                )
+            }
+            body = JsonObject().apply {
+                addProperty("claim_token", claimToken)
+                addProperty("captcha_param", param)
+            }
+            val (status2, text2) = httpPostJson(
+                "$host$PATH_DAILY_CLAIM", body.toString(), appHeaders(credential, account),
+            )
+            if (status2 in 200..299) return interpretClaim(text2)
+            return ProviderActionResult.failure("daily-claim 提交失败（HTTP $status2）：${text2.take(160)}")
+        }
+        return null
+    }
+
+    /** 解析 daily-claim 的响应；{@code claimed} 但 +0 视为今日已领。 */
+    private fun interpretClaim(text: String): ProviderActionResult {
+        val json = runCatching { JsonParser.parseString(text).asJsonObject }.getOrNull()
+        val code = json?.get("code")?.takeIf { it.isJsonPrimitive }?.asLong ?: -1L
+        val data = json?.objOrNull("data")
+        val st = data?.stringOrNull("status").orEmpty()
+        val granted = data?.get("granted_points")?.takeIf { it.isJsonPrimitive }?.asLong ?: 0L
+        return when {
+            code == 0L && granted > 0 -> ProviderActionResult.success("签到成功，+$granted 积分")
+            code == 0L && (st == "claimed" || st == "already_claimed" || st == "claimed_today") ->
+                ProviderActionResult.success("今日已领取")
+            text.contains("already_claimed") || text.contains("1000204") ->
+                ProviderActionResult.success("今日已领取")
+            else -> ProviderActionResult.failure("签到返回异常：${text.take(160)}")
+        }
+    }
+
+    /** `/work/home` 触发每日发放这条老路径，尽力而为。 */
+    private fun settingInfoCheckin(credential: Credential): ProviderActionResult {
+        return try {
             val before = todayGrantedPoints(credential)
             val (status, text) = getJson("$host$PATH_SETTING_INFO", jsonHeaders(credential) + desktopHeaders())
             val payload = runCatching { JsonParser.parseString(text).asJsonObject }.getOrNull()
@@ -647,6 +728,29 @@ class RaccoonProvider(
         }
     }
 
+    /** POST 并返回 (状态码, 响应体)；与 [getJson] 同一套连接参数。 */
+    private fun httpPostJson(url: String, body: String, headers: Map<String, String>): Pair<Int, String> =
+        postJson(url, body, headers)
+
+    /**
+     * 官方 App 请求头。
+     *
+     * <p>与 WebView 里那套 `X-Client-Platform: web` 不同：每日签到是 App 接口。
+     * {@code X-Requested-With} 不在服务端 CORS 白名单里，所以只能由原生侧发，不能放 JS。</p>
+     */
+    private fun appHeaders(credential: Credential, account: ProviderAccount): Map<String, String> = buildMap {
+        put("Authorization", "Bearer ${credential.accessToken}")
+        put("Content-Type", "application/json")
+        put("Accept", "application/json, text/plain, */*")
+        put("X-Client-Platform", APP_PLATFORM)
+        put("X-Client-Version", APP_VERSION)
+        put("X-Requested-With", "com.xiaohuanxiong.office")
+        put("X-Raccoon-Language", "zh")
+        // 与纯 HTTP 路径共用一个稳定设备 ID，保证两次请求指纹一致
+        put("X-Client-Device-ID", account.uid)
+        put("User-Agent", CLIENT_UA)
+    }
+
     private fun jsonHeaders(credential: Credential): Map<String, String> = buildMap {
         putAll(bearerHeaders(credential.accessToken))
         put("User-Agent", CLIENT_UA)
@@ -780,6 +884,20 @@ class RaccoonProvider(
          * 这就是用户「签到不起作用」的根因。
          */
         const val PATH_SETTING_INFO = "/api/web/office/v3/setting_info"
+
+        /**
+         * 官方两步签到。实测（2026-12 HAR）真实接口是这两条，
+         * 而不是 `desktop/v1/login/points/grant`（那是桌面端登录奖励，恒返回 granted=false）。
+         */
+        const val PATH_DAILY_CLAIM_PREPARE = "/api/web/points/v2/daily-claim/prepare"
+        const val PATH_DAILY_CLAIM = "/api/web/points/v2/daily-claim"
+
+        /**
+         * 官方 App 的请求头。服务端按这套组合判定「调用方是官方 App」，
+         * 少一个（尤其 X-Client-Platform / X-Client-Version）就会被当非官方端。
+         */
+        const val APP_PLATFORM = "app-android"
+        const val APP_VERSION = "1.1.3"
 
         /** 桌面客户端标识（与 Buddy2api 一致：office-raccoon/1.0.0 + v1.0.0）。 */
         const val CLIENT_PLATFORM = "desktop-windows"
