@@ -313,12 +313,42 @@ private fun AppRoot(viewModel: AppViewModel, state: AppUiState) {
             }
         },
     ) { insets ->
-        // 底栏隐藏期间冻结内容区底部 padding：否则返回时视口变矮，
-        // LazyColumn 像素偏移不变，最后一张卡片会被底栏遮半截
+        // 内容区底部留白**必须恒定**，否则列表会被顶上去。
+        //
+        // 踩过的两个坑（同一个症状：滑到底 → 进二级页 → 返回，最后一项被底栏盖住）：
+        //
+        // ① 最早直接写 `padding(bottom = insets.calculateBottomPadding())`。
+        //    底栏是 AnimatedVisibility 滑入的，动画期间 Scaffold 量到的 bottomBar 高度
+        //    从 0 逐渐增长，于是返回瞬间采到的是「只有导航条那一截」的小值。
+        //
+        // ② 后来改成「只记上一次 > 0 的值」，仍然不对 —— 因为问题的本质不是
+        //    「采样时机」，而是 **boxBottom 在 subPage 期间会变**：
+        //      subPage != null → 底栏淡出 → bottomBar 槽位高度变 0
+        //                       → insets 只剩导航条高度 → boxBottom 变小
+        //      subPage == null → 底栏回来 → insets 变成底栏高度 → boxBottom 变大
+        //    内容区高度这一涨一落，verticalScroll 会把滚动位置钳制到新的最大偏移，
+        //    用户看到的就是「返回后列表整体下移、最后一项被盖住」。
+        //
+        // 正解：padding 只认「底栏可见时的完整高度」，且**只增不减**。
+        // 底栏淡出期间继续按旧值留白（多出的空白被二级页盖住，看不见），
+        // 返回时内容区高度一点没变，滚动位置自然不动。
         val insetsBottom = insets.calculateBottomPadding()
-        var lastVisibleBottom by remember { mutableStateOf(0.dp) }
-        if (showBottomBar && insetsBottom > 0.dp) lastVisibleBottom = insetsBottom
-        val boxBottom = if (showBottomBar) insetsBottom else lastVisibleBottom
+        var stableBottom by remember { mutableStateOf(0.dp) }
+        // 首次进入时底栏也在做入场动画（从下方滑上来），第一帧量到的高度偏小。
+        // 等它落位（320ms > 入场 300ms）再开始采样，之后只增不减。
+        var barMeasurable by remember { mutableStateOf(false) }
+        LaunchedEffect(Unit) {
+            kotlinx.coroutines.delay(320)
+            barMeasurable = true
+        }
+        // 只在「底栏在 + 已落位」时更新；只增不减，动画中间的小值不会把值拉低
+        if (showBottomBar && barMeasurable && insetsBottom > stableBottom) {
+            stableBottom = insetsBottom
+        }
+        // 关键：不再区分 showBottomBar，始终用 stableBottom。
+        // 底栏淡出期间多出来的留白被二级页盖住，看不见；
+        // 返回时内容区高度没变过，滚动位置就不会被钳制。
+        val boxBottom = stableBottom
         // 外层满屏盒：二级页覆盖层画在这里，能盖住主页面底部冻结的留白与导航条区域
         Box(Modifier.fillMaxSize()) {
         Box(
