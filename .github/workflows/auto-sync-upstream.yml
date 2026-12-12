@@ -234,8 +234,21 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v6
         with:
-          # 注意：二改锁定 9.0.0，不要跟上游的 9.9.1
-          gradle-version: '9.0.0'
+          # 不写死版本：Gradle 版本由 gradle/wrapper/gradle-wrapper.properties 决定。
+          #
+          # 原来这里硬编码 '9.0.0'，注释写着「二改锁定 9.0.0，不要跟上游的 9.9.1」——
+          # 那是 fork 曾因 Android Code Studio 兼容性回退工具链时留下的。后来
+          # revert 掉那次回退、跟随上游升到 AGP 9.5.1 之后，这个锁定就成了地雷：
+          #
+          #   Failed to apply plugin 'com.android.internal.version-check'
+          #     > Minimum supported Gradle version is 9.6.0. Current version is 9.0.0.
+          #
+          # 症状很有迷惑性：sync job 成功、发版 workflow 也成功（它本来就用 9.9.1），
+          # 只有这条 CI 的 build job 在「静态检查」步骤红掉，看起来像代码问题。
+          #
+          # 不指定 gradle-version 时 setup-gradle 会用仓库自带的 wrapper，
+          # 从此版本只有一个来源，不会再出现「两个 workflow 用不同 Gradle」的分裂。
+          gradle-version: wrapper
 
       # --------------------------------------------------------
       # 版本号：只比上游大一点点
