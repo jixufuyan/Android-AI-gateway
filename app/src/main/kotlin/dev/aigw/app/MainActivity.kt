@@ -314,11 +314,31 @@ private fun AppRoot(viewModel: AppViewModel, state: AppUiState) {
         },
     ) { insets ->
         // 底栏隐藏期间冻结内容区底部 padding：否则返回时视口变矮，
-        // LazyColumn 像素偏移不变，最后一张卡片会被底栏遮半截
+        // LazyColumn 像素偏移不变，最后一张卡片会被底栏遮半截。
+        //
+        // ★ 不能只记「上一次 insetsBottom > 0」——底栏是用 AnimatedVisibility 滑入的，
+        //   动画期间 Scaffold 量到的 bottomBar 高度是从 0 逐渐增长的，于是在返回瞬间
+        //   insetsBottom 会先报一个很小的值（只有导航条那一截），被当成「正确值」冻住。
+        //   结果就是用户看到的：滑到底部 → 进二级页 → 返回，最后一两项被底栏盖住。
+        //
+        // 正确做法是只认「底栏完全落位」时的值：showBottomBar 为真、且底栏入场动画
+        // 已经结束（300ms）。用一个显式的「是否已稳定」标志，避免动画中途采样。
         val insetsBottom = insets.calculateBottomPadding()
-        var lastVisibleBottom by remember { mutableStateOf(0.dp) }
-        if (showBottomBar && insetsBottom > 0.dp) lastVisibleBottom = insetsBottom
-        val boxBottom = if (showBottomBar) insetsBottom else lastVisibleBottom
+        var stableBottom by remember { mutableStateOf(0.dp) }
+        var barSettled by remember { mutableStateOf(false) }
+        LaunchedEffect(showBottomBar) {
+            if (showBottomBar) {
+                // 底栏入场动画 300ms，等它落位后再采样，否则采到的是增长中的中间值
+                kotlinx.coroutines.delay(320)
+                barSettled = true
+            } else {
+                barSettled = false
+            }
+        }
+        if (showBottomBar && barSettled && insetsBottom > stableBottom) {
+            stableBottom = insetsBottom
+        }
+        val boxBottom = if (showBottomBar) insetsBottom else stableBottom
         // 外层满屏盒：二级页覆盖层画在这里，能盖住主页面底部冻结的留白与导航条区域
         Box(Modifier.fillMaxSize()) {
         Box(
