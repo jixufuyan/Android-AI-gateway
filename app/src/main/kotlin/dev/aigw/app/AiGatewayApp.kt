@@ -58,6 +58,12 @@ class AiGatewayApp : Application() {
                 )
             },
         )
+        // 小浣熊签到需要 WebView 跑阿里云 TRACELESS 验证码（纯 HTTP 算不出 captcha_param），
+        // core 模块没有 Context 创建窗口，所以在这里把桥接上。
+        // 用悬浮窗而不是 Activity：Activity 会让状态栏/底部导航条变色。
+        created.webCheckin = dev.aigw.core.provider.WebCheckinBridge { _, root, token, device ->
+            dev.aigw.app.ui.RaccoonCaptchaRunner.solve(this, root, token, device)
+        }
         engine = created
         getSystemService<NotificationManager>()?.apply {
             createNotificationChannel(
