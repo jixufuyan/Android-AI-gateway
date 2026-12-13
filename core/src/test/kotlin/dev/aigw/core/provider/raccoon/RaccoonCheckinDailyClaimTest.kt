@@ -213,6 +213,46 @@ class RaccoonCheckinDailyClaimTest {
         }
     }
 
+    // ------------------------------------------------------------------ 409 已领
+
+    @Test
+    fun `claim 返回 409 already_claimed 视为今日已领而不是失败`() {
+        // 实测截图：daily-claim 提交失败（HTTP 409）
+        //   {"biz_code":"POINTS_DAILY_CLAIM_ALREADY_CLAIMED","code":1000204,
+        //    "message":"already_claimed","details":"每日积分已领取"}
+        // 这不是错误 —— 验证码通过了、claim 也执行了，只是服务端说今天已经领过。
+        val server = startServer()
+        server.json(PREPARE_PATH, """{"code":0,"data":{"claim_token":"tok1"}}""")
+        server.json(
+            CLAIM_PATH,
+            """{"biz_code":"POINTS_DAILY_CLAIM_ALREADY_CLAIMED","code":1000204,""" +
+                """"message":"already_claimed","details":"每日积分已领取"}""",
+            status = 409,
+        )
+        try {
+            val base = "http://127.0.0.1:${server.address.port}"
+            val result = RaccoonProvider(host = base).performAction(account(), ACTION_CHECKIN, JsonObject())
+            assertTrue(result.ok, "409 already_claimed 不能算失败：${result.message}")
+            assertTrue(result.message.contains("已领"), result.message)
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun `409 且不是 already_claimed 时仍如实报失败`() {
+        val server = startServer()
+        server.json(PREPARE_PATH, """{"code":0,"data":{"claim_token":"tok1"}}""")
+        server.json(CLAIM_PATH, """{"code":500,"message":"conflict"}""", status = 409)
+        try {
+            val base = "http://127.0.0.1:${server.address.port}"
+            val result = RaccoonProvider(host = base).performAction(account(), ACTION_CHECKIN, JsonObject())
+            assertFalse(result.ok, "409 但不是已领，不能假装成功：${result.message}")
+        } finally {
+            server.stop(0)
+        }
+    }
+
     // ------------------------------------------------------------------ 端点常量
 
     @Test
