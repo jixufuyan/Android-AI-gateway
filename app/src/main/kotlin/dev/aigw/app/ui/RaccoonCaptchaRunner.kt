@@ -108,6 +108,8 @@ object RaccoonCaptchaRunner {
         private val root: String,
         private val token: String,
         private val deviceId: String,
+        /** 带主题的 Context（Activity）；有它时 WebView 渲染环境才完整。 */
+        private val activityContext: Context? = null,
     ) {
         private val ui = Handler(Looper.getMainLooper())
         private var web: WebView? = null
@@ -135,24 +137,25 @@ object RaccoonCaptchaRunner {
 
         @SuppressLint("SetJavaScriptEnabled", "AddJavascriptInterface")
         fun start() {
-            // ★ 先查悬浮窗权限，没有就**直接走不需要权限的保底路径**。
+            // ★ 第一步：先起一个宿主 Activity，拿到**带主题的 Context**。
             //
-            // TYPE_APPLICATION_OVERLAY（窗口类型 2038）需要「显示在其他应用上层」，
-            // 而该权限默认关闭。之前这里没查权限，失败后又用**同一个窗口类型**
-            // 降级成 1×1 —— 两条路失败条件完全相同，等于没降级。实测：
-            //   permission denied for window type 2038
-            // 签到直接不可用。
-            if (!canDrawOverlays()) {
-                Log.i(TAG, "没有悬浮窗权限，改用 Activity 承载（签到可用，可能有系统栏变色）")
-                startInActivity()
-                return
+            // 为什么必须先拿到它：用 Application context 创建 WebView 时，
+            // 它没有关联的窗口与主题，部分 ROM 上渲染环境不完整 —— 表现就是
+            // 脚本注入成功、但页面里的 JS 跑不起来（验证码 SDK 初始化后
+            // captchaVerifyCallback 永不回调），最终拿到 null。
+            // Java 版用的是 `new WebView(this)`（Activity），这里对齐。
+            RaccoonCaptchaHostActivity.attach(context) { host ->
+                if (host == null) {
+                    finish(null, "无法创建验证码窗口（Activity 启动失败）")
+                    return@attach
+                }
+                buildAndMount(host)
             }
-            val wm = context.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
-            if (wm == null) {
-                startInActivity()
-                return
-            }
-            val wv = WebView(context)
+        }
+
+        /** 用宿主 Activity 的 context 建 WebView，再按权限决定挂哪里。 */
+        private fun buildAndMount(host: RaccoonCaptchaHostActivity) {
+            val wv = WebView(host)
             // 尺寸给真实值：SDK 会检查挂载点 offsetWidth/offsetHeight，
             // 1×1 在部分版本被判为「不可见」而不初始化验证码。
             wv.layoutParams = WindowManager.LayoutParams(
@@ -165,17 +168,25 @@ object RaccoonCaptchaRunner {
             wv.setBackgroundColor(0x00000000)
             wv.setLayerType(View.LAYER_TYPE_NONE, null)
             web = wv
-
             configure(wv)
 
-            // 悬浮窗参数：不抢焦点、不改变系统栏、不参与任务栈。
-            //   FLAG_NOT_FOCUSABLE      → 不抢输入焦点，用户能继续操作别处
-            //   FLAG_NOT_TOUCHABLE      → 不拦截触摸（触摸由 dispatchTouchEvent 内部注入）
-            //   FLAG_LAYOUT_IN_SCREEN   → 允许铺到全屏
-            //   FLAG_LAYOUT_NO_LIMITS   → 不受系统栏边界限制
-            // 类型用 TYPE_APPLICATION_OVERLAY（API 26+），不需要悬浮窗权限是因为
-            // 应用在前台时自身窗口之上无需 SYSTEM_ALERT_WINDOW。
-            val type = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+            // 没悬浮窗权限就别试悬浮窗了（那需要 SYSTEM_ALERT_WINDOW，默认关闭）。
+            // 直接把 WebView 挂到宿主 Activity 上 —— 不需要任何权限。
+            if (!canDrawOverlays()) {
+                Log.i(TAG, "没有悬浮窗权限，用 Activity 承载（签到可用，可能有系统栏变色）")
+                host.setContentView(wv)
+                attachedInActivity = true
+                beginInject(wv)
+                return
+            }
+
+            val wm = context.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
+            if (wm == null) {
+                host.setContentView(wv)
+                attachedInActivity = true
+                beginInject(wv)
+                return
+            }
             val flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
@@ -183,33 +194,29 @@ object RaccoonCaptchaRunner {
             val lp = WindowManager.LayoutParams(
                 WindowManager.LayoutParams.MATCH_PARENT,
                 WindowManager.LayoutParams.MATCH_PARENT,
-                type,
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
                 flags,
                 PixelFormat.TRANSLUCENT,
             ).apply {
                 gravity = Gravity.TOP or Gravity.START
-                // 完全透明：不留任何底色，系统栏不受影响
                 dimAmount = 0f
                 if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
                     layoutInDisplayCutoutMode =
                         WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
                 }
             }
-
             try {
                 wm.addView(wv, lp)
                 added = true
+                beginInject(wv)
             } catch (t: Throwable) {
-                // 权限检查通过但 addView 仍失败（部分 ROM 的额外限制）：
-                // 走不需要任何权限的 Activity 保底路径。
+                // 权限检查通过但 addView 仍失败（部分 ROM 的额外限制）：走 Activity 保底
                 Log.w(TAG, "悬浮窗添加失败（$t），改用 Activity 承载")
-                runCatching { wv.destroy() }
-                web = null
-                startInActivity()
-                return
+                runCatching { wm.removeView(wv) }
+                runCatching { host.setContentView(wv) }
+                attachedInActivity = true
+                beginInject(wv)
             }
-
-            beginInject(wv)
         }
 
         /** WebView 通用配置（两条承载路径共用）。 */
@@ -249,25 +256,6 @@ object RaccoonCaptchaRunner {
                 return true
             }
             return android.provider.Settings.canDrawOverlays(context)
-        }
-
-        /**
-         * 保底路径：用 [RaccoonCaptchaHostActivity] 自己的窗口承载 WebView。
-         *
-         * <p><b>不需要任何权限</b>，代价是窗口背景可能参与系统栏着色
-         * （用户看到状态栏/导航条变色），但签到能正常完成。</p>
-         */
-        private fun startInActivity() {
-            RaccoonCaptchaHostActivity.attach(context) { wv ->
-                if (wv == null) {
-                    finish(null, "无法创建验证码窗口（Activity 启动失败）")
-                    return@attach
-                }
-                web = wv
-                attachedInActivity = true
-                configure(wv)
-                beginInject(wv)
-            }
         }
 
         fun stop() {
