@@ -40,7 +40,16 @@ class RaccoonCaptchaHostActivity : Activity() {
          * 由 [RaccoonCaptchaRunner] 在**没有悬浮窗权限**时调用。
          * 调用方负责之后的一切（加载页面、注入脚本、收尾）。
          */
-        fun attach(context: Context, onReady: (WebView?) -> Unit) {
+        /**
+         * 启动宿主 Activity，交出**它自己**（带主题的 Context）。
+         *
+         * <p>为什么要交出 Activity 而不是 Application：用 Application context 创建
+         * WebView 时，它没有关联的窗口与主题，部分 ROM 上渲染环境不完整 ——
+         * 表现为脚本注入成功但页面 JS 跑不起来，验证码永远拿不到。</p>
+         *
+         * <p>调用方拿到这个 Context 后自己决定把 WebView 挂悬浮窗还是挂这里。</p>
+         */
+        fun attach(context: Context, onReady: (RaccoonCaptchaHostActivity?) -> Unit) {
             val app = context.applicationContext ?: context
             pending = onReady
             try {
@@ -55,7 +64,7 @@ class RaccoonCaptchaHostActivity : Activity() {
         }
 
         /** 待交付的回调（同一时刻只跑一个签到）。 */
-        private var pending: ((WebView?) -> Unit)? = null
+        private var pending: ((RaccoonCaptchaHostActivity?) -> Unit)? = null
 
         /** 收尾：让 Activity 自己结束。 */
         fun finishHost() {
@@ -90,21 +99,13 @@ class RaccoonCaptchaHostActivity : Activity() {
             addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         }
 
-        val wv = WebView(this)
-        wv.layoutParams = FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            ViewGroup.LayoutParams.MATCH_PARENT,
-        )
-        wv.alpha = 0.01f
-        wv.setBackgroundColor(0x00000000)
-        wv.setLayerType(View.LAYER_TYPE_NONE, null)
-        web = wv
-        setContentView(wv)
-
+        // 这里**不**自己建 WebView：只把自己（带主题的 Context）交给调用方，
+        // 由它决定挂悬浮窗还是挂在这个 Activity 上。
+        setContentView(FrameLayout(this))
         current = this
         val cb = pending
         pending = null
-        cb?.invoke(wv)
+        cb?.invoke(this)
     }
 
     override fun onResume() {
