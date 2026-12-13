@@ -347,10 +347,20 @@ class AutoglmProvider(
         val (data, error) = AutoglmErrors.dataOf(res.body)
         if (data == null) return ProviderActionResult.failure(error)
         if (data.bool("already_completed")) return ProviderActionResult.success("今天已签到")
+        val reward = data.get("reward_points")?.takeIf { it.isJsonPrimitive }?.asDouble ?: 0.0
+        // success 字段存在且为 true → 明确成功
         if (data.bool("success")) {
-            val reward = data.get("reward_points")?.takeIf { it.isJsonPrimitive }?.asDouble ?: 0.0
             return ProviderActionResult.success(
                 if (reward > 0) "签到成功，获得 ${reward.toLong()} 积分" else "签到成功",
+            )
+        }
+        // success 字段**缺失**（不是 false）：HTTP 200 且没有业务错误码，
+        // 说明上游接受了这次签到请求。以前这里会走到 failure，用户看到
+        // 「智谱签到成功了但提示失败」。只有 success 明确为 false 才判失败。
+        val hasSuccess = data.has("success")
+        if (!hasSuccess) {
+            return ProviderActionResult.success(
+                if (reward > 0) "签到成功，获得 ${reward.toLong()} 积分" else "签到已完成",
             )
         }
         return ProviderActionResult.failure("签到未成功：${res.body.take(160)}")
