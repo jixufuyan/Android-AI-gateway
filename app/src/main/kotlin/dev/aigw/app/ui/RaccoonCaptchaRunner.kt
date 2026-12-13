@@ -112,6 +112,8 @@ object RaccoonCaptchaRunner {
         private val ui = Handler(Looper.getMainLooper())
         private var web: WebView? = null
         private var added = false
+        /** 是否走的是 Activity 保底路径（收尾时要 finish 那个 Activity）。 */
+        private var attachedInActivity = false
 
         private var btnCx = -1f
         private var btnCy = -1f
@@ -133,9 +135,21 @@ object RaccoonCaptchaRunner {
 
         @SuppressLint("SetJavaScriptEnabled", "AddJavascriptInterface")
         fun start() {
+            // ★ 先查悬浮窗权限，没有就**直接走不需要权限的保底路径**。
+            //
+            // TYPE_APPLICATION_OVERLAY（窗口类型 2038）需要「显示在其他应用上层」，
+            // 而该权限默认关闭。之前这里没查权限，失败后又用**同一个窗口类型**
+            // 降级成 1×1 —— 两条路失败条件完全相同，等于没降级。实测：
+            //   permission denied for window type 2038
+            // 签到直接不可用。
+            if (!canDrawOverlays()) {
+                Log.i(TAG, "没有悬浮窗权限，改用 Activity 承载（签到可用，可能有系统栏变色）")
+                startInActivity()
+                return
+            }
             val wm = context.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
             if (wm == null) {
-                finish(null, "拿不到 WindowManager")
+                startInActivity()
                 return
             }
             val wv = WebView(context)
@@ -152,24 +166,7 @@ object RaccoonCaptchaRunner {
             wv.setLayerType(View.LAYER_TYPE_NONE, null)
             web = wv
 
-            with(wv.settings) {
-                javaScriptEnabled = true
-                domStorageEnabled = true
-                databaseEnabled = true
-                // 不硬编码 UA：默认 UA 自带 "; wv)" 标记，与 WebView 环境自洽。
-                runCatching { userAgentString = WebSettings.getDefaultUserAgent(context) }
-            }
-            CookieManager.getInstance().apply {
-                setAcceptCookie(true)
-                setAcceptThirdPartyCookies(wv, true)
-            }
-            wv.addJavascriptInterface(Bridge(), "XHX")
-            wv.webViewClient = object : WebViewClient() {
-                override fun onPageFinished(view: WebView, url: String?) {
-                    super.onPageFinished(view, url)
-                    inject(view)
-                }
-            }
+            configure(wv)
 
             // 悬浮窗参数：不抢焦点、不改变系统栏、不参与任务栈。
             //   FLAG_NOT_FOCUSABLE      → 不抢输入焦点，用户能继续操作别处
@@ -203,41 +200,74 @@ object RaccoonCaptchaRunner {
                 wm.addView(wv, lp)
                 added = true
             } catch (t: Throwable) {
-                // 没有悬浮窗权限（TYPE_APPLICATION_OVERLAY 需要 SYSTEM_ALERT_WINDOW）。
-                // 降级：挂成 1×1 的普通窗口 —— 尺寸小到看不见，
-                // 但 DOM 里仍然给足尺寸，SDK 的可见性检查照样通过。
-                // 关键是不能退回 Activity（那会让系统栏变色，就是本次要修的问题）。
-                Log.w(TAG, "悬浮窗添加失败，降级为 1×1 窗口：$t")
-                val fallback = WindowManager.LayoutParams(
-                    1, 1,
-                    WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-                    flags,
-                    PixelFormat.TRANSLUCENT,
-                ).apply {
-                    gravity = Gravity.TOP or Gravity.START
-                    x = -2
-                    y = -2
-                    dimAmount = 0f
-                }
-                try {
-                    wm.addView(wv, fallback)
-                    added = true
-                    // 窗口只有 1×1，但页面本身必须按真实视口排版：
-                    // 用 CSS 把 body 撑成屏幕大小，SDK 量到的挂载点尺寸才正常。
-                    wv.setInitialScale(100)
-                } catch (t2: Throwable) {
-                    Log.w(TAG, "降级也失败：$t2")
-                    finish(null, "无法创建验证码窗口（需要悬浮窗权限）：$t2")
-                    return
-                }
+                // 权限检查通过但 addView 仍失败（部分 ROM 的额外限制）：
+                // 走不需要任何权限的 Activity 保底路径。
+                Log.w(TAG, "悬浮窗添加失败（$t），改用 Activity 承载")
+                runCatching { wv.destroy() }
+                web = null
+                startInActivity()
+                return
             }
 
+            beginInject(wv)
+        }
+
+        /** WebView 通用配置（两条承载路径共用）。 */
+        private fun configure(wv: WebView) {
+            with(wv.settings) {
+                javaScriptEnabled = true
+                domStorageEnabled = true
+                databaseEnabled = true
+                // 不硬编码 UA：默认 UA 自带 "; wv)" 标记，与 WebView 环境自洽。
+                runCatching { userAgentString = WebSettings.getDefaultUserAgent(context) }
+            }
+            CookieManager.getInstance().apply {
+                setAcceptCookie(true)
+                setAcceptThirdPartyCookies(wv, true)
+            }
+            wv.addJavascriptInterface(Bridge(), "XHX")
+            wv.webViewClient = object : WebViewClient() {
+                override fun onPageFinished(view: WebView, url: String?) {
+                    super.onPageFinished(view, url)
+                    inject(view)
+                }
+            }
+        }
+
+        /** 注入脚本 + 加载壳页（两条承载路径共用）。 */
+        private fun beginInject(wv: WebView) {
             ui.postDelayed({ inject(wv) }, 3_000L)
             ui.postDelayed({ inject(wv) }, 8_000L)
             ui.postDelayed(timeout, TIMEOUT_MS)
-
             // 关键：loadDataWithBaseURL 才能拿到 https://localhost 这个 Origin
             wv.loadDataWithBaseURL(LOCAL_ORIGIN, SHELL_HTML, "text/html", "utf-8", null)
+        }
+
+        /** 是否已授予「显示在其他应用上层」权限。 */
+        private fun canDrawOverlays(): Boolean {
+            if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.M) {
+                return true
+            }
+            return android.provider.Settings.canDrawOverlays(context)
+        }
+
+        /**
+         * 保底路径：用 [RaccoonCaptchaHostActivity] 自己的窗口承载 WebView。
+         *
+         * <p><b>不需要任何权限</b>，代价是窗口背景可能参与系统栏着色
+         * （用户看到状态栏/导航条变色），但签到能正常完成。</p>
+         */
+        private fun startInActivity() {
+            RaccoonCaptchaHostActivity.attach(context) { wv ->
+                if (wv == null) {
+                    finish(null, "无法创建验证码窗口（Activity 启动失败）")
+                    return@attach
+                }
+                web = wv
+                attachedInActivity = true
+                configure(wv)
+                beginInject(wv)
+            }
         }
 
         fun stop() {
@@ -252,6 +282,11 @@ object RaccoonCaptchaRunner {
             }
             runCatching { wv.stopLoading() }
             runCatching { wv.destroy() }
+            // Activity 保底路径：收尾时把它关掉，否则会残留在任务栈里
+            if (attachedInActivity) {
+                attachedInActivity = false
+                runCatching { RaccoonCaptchaHostActivity.finishHost() }
+            }
         }
 
         private fun inject(view: WebView?) {
