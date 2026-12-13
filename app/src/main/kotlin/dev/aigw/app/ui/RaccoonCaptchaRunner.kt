@@ -23,16 +23,19 @@ import java.util.concurrent.TimeUnit
 /**
  * 小浣熊签到的阿里云 TRACELESS 验证码。
  *
- * ## 为什么用 WindowManager 悬浮窗，而不是 Activity
- * 早期用透明 Activity（`Theme.Translucent.NoTitleBar`）承载 WebView，实测有两个问题：
- * 1. **状态栏与底部导航条变黑**。`Theme.Translucent` 家族的 `windowBackground` 是
- *    半透明**黑**（`#80000000`），即使把 `statusBarColor` / `navigationBarColor` 设成
- *    透明、把 `windowBackground` 设成 transparent，部分 ROM 上系统栏仍会按窗口背景着色，
- *    用户看到的就是上下两条黑边。
- * 2. 全屏 Activity 会接管整个窗口，进入/退出时的过渡在视觉上「闪一下」。
+ * ## 承载方式：Activity 优先，悬浮窗兜底
  *
- * 悬浮窗方案不创建 Activity、不改变任何系统栏颜色、不进入任务栈，
- * 屏幕上只有一块 alpha≈0 的 WebView，视觉上完全无感。
+ * **当前用 [RaccoonCaptchaHostActivity] 的窗口承载 WebView**（`setContentView`），
+ * 与 Java 版（本地网关 1.6.70，实测可签到）保持一致。
+ *
+ * 曾经优先用 `TYPE_APPLICATION_OVERLAY` 悬浮窗（视觉上更无感：不改变系统栏、
+ * 不进任务栈）。但实测**验证码一直拿不到**——两者的差别不只是「窗口挂在哪」，
+ * 还包括 WebView 的窗口附属关系与渲染上下文。既然 Activity 方案已被验证可行，
+ * 就以可靠性优先，不再为了「视觉无痕」牺牲功能。
+ *
+ * <p>注意 `Theme.Translucent` 家族的 `windowBackground` 是半透明**黑**
+ * （`#80000000`），所以宿主 Activity 的主题必须显式把 windowBackground
+ * 和两个系统栏都设成全透明，否则用户会看到上下两条黑边。</p>
  *
  * ## 与官方 App 对齐的三个关键点（缺一不可）
  * 1. **页面 Origin 必须是 `https://localhost`**：官方 App 是内嵌 WebView，服务端 CORS
@@ -49,6 +52,9 @@ object RaccoonCaptchaRunner {
 
     /** 整体超时。TRACELESS 正常 2~5 秒出结果。 */
     private const val TIMEOUT_MS = 60_000L
+
+    /** 注入后多久检查 jsStart 探针；未见即判定脚本解析失败（避免干等 60 秒）。 */
+    private const val PARSE_CHECK_MS = 2_500L
 
     /** 本地壳页 baseUrl：决定页面 Origin，必须与官方 App 一致。 */
     private const val LOCAL_ORIGIN = "https://localhost/"
@@ -124,6 +130,8 @@ object RaccoonCaptchaRunner {
         @Volatile
         private var gotParam = false
         private var finished = false
+        /** 是否已见过 jsStart（脚本成功解析）。 */
+        private var jsParsed = false
         private val stages = StringBuilder()
         private var captchaType = ""
 
@@ -170,53 +178,19 @@ object RaccoonCaptchaRunner {
             web = wv
             configure(wv)
 
-            // 没悬浮窗权限就别试悬浮窗了（那需要 SYSTEM_ALERT_WINDOW，默认关闭）。
-            // 直接把 WebView 挂到宿主 Activity 上 —— 不需要任何权限。
-            if (!canDrawOverlays()) {
-                Log.i(TAG, "没有悬浮窗权限，用 Activity 承载（签到可用，可能有系统栏变色）")
-                host.setContentView(wv)
-                attachedInActivity = true
-                beginInject(wv)
-                return
-            }
-
-            val wm = context.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
-            if (wm == null) {
-                host.setContentView(wv)
-                attachedInActivity = true
-                beginInject(wv)
-                return
-            }
-            val flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
-            val lp = WindowManager.LayoutParams(
-                WindowManager.LayoutParams.MATCH_PARENT,
-                WindowManager.LayoutParams.MATCH_PARENT,
-                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-                flags,
-                PixelFormat.TRANSLUCENT,
-            ).apply {
-                gravity = Gravity.TOP or Gravity.START
-                dimAmount = 0f
-                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
-                    layoutInDisplayCutoutMode =
-                        WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
-                }
-            }
-            try {
-                wm.addView(wv, lp)
-                added = true
-                beginInject(wv)
-            } catch (t: Throwable) {
-                // 权限检查通过但 addView 仍失败（部分 ROM 的额外限制）：走 Activity 保底
-                Log.w(TAG, "悬浮窗添加失败（$t），改用 Activity 承载")
-                runCatching { wm.removeView(wv) }
-                runCatching { host.setContentView(wv) }
-                attachedInActivity = true
-                beginInject(wv)
-            }
+            // ★ 优先用 **Activity 承载**，与 Java 版保持一致。
+            //
+            // 为什么不优先用悬浮窗：Java 版（本地网关 1.6.70）验证能跑通的方案
+            // 就是「Activity + setContentView(WebView)」。Kotlin 版之前走悬浮窗
+            // （TYPE_APPLICATION_OVERLAY），验证码一直拿不到 —— 两者差的不只是
+            // 承载方式，还包括 WebView 的窗口附属关系与渲染上下文。
+            //
+            // 悬浮窗留着作为「Activity 挂不上」时的兜底：它需要
+            // SYSTEM_ALERT_WINDOW 权限，而且视觉上更无感，但可靠性不如 Activity。
+            Log.i(TAG, "用 Activity 承载 WebView（与 Java 版一致，可靠性最高）")
+            host.setContentView(wv)
+            attachedInActivity = true
+            beginInject(wv)
         }
 
         /** WebView 通用配置（两条承载路径共用）。 */
@@ -277,9 +251,26 @@ object RaccoonCaptchaRunner {
             }
         }
 
+        /**
+         * 注入脚本，并安排一次「是否成功解析」的检查。
+         *
+         * <p>{@code jsStart} 是脚本第一行，只要 JS 解析成功就必然执行。
+         * 2.5 秒内没收到它，基本可以断定是脚本语法错误 —— 立刻收口报错，
+         * 而不是干等 60 秒超时（用户感知就是「卡很久」）。</p>
+         */
         private fun inject(view: WebView?) {
             if (finished || view == null) return
             runCatching { view.evaluateJavascript(buildJs(), null) }
+            ui.postDelayed({
+                if (!finished && !jsParsed) {
+                    finish(
+                        null,
+                        "注入脚本解析失败（2.5s 内没收到 jsStart 探针）。" +
+                            "通常是 buildJs() 拼出的 JS 语法错误，" +
+                            "或 XHX 桥未注册（addJavascriptInterface 没生效）",
+                    )
+                }
+            }, PARSE_CHECK_MS)
         }
 
         private fun finish(param: String?, detail: String) {
@@ -298,11 +289,19 @@ object RaccoonCaptchaRunner {
         private inner class Bridge {
             @JavascriptInterface
             fun r(kind: String?, status: String?, body: String?) {
+                val k = kind.orEmpty()
                 val b = body.orEmpty()
-                if (stages.indexOf(kind.orEmpty()) < 0) {
-                    stages.append(kind).append(' ')
+                if (stages.indexOf(k) < 0) {
+                    stages.append(k).append(' ')
                 }
-                ui.post { handle(kind.orEmpty(), b) }
+                if (k == "jsStart") {
+                    jsParsed = true
+                }
+                // ★ 每一步都打 logcat：以前只在内存里记阶段，
+                // 用户完全看不到「卡在哪」，只能等到超时看到一句笼统的失败。
+                // adb logcat -s RaccoonCaptcha 就能看到完整过程。
+                Log.i(TAG, "[$k] ${b.take(160)}")
+                ui.post { handle(k, b) }
             }
         }
 
