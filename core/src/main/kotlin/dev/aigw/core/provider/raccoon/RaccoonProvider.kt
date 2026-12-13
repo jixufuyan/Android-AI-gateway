@@ -496,7 +496,9 @@ class RaccoonProvider(
         val (status1, text1) = httpPostJson(
             "$host$PATH_DAILY_CLAIM", body.toString(), appHeaders(credential, account),
         )
-        if (status1 in 200..299) return interpretClaim(text1)
+        // 409 也要交给 interpretClaim：服务端「今日已领」用 409 +
+        // POINTS_DAILY_CLAIM_ALREADY_CLAIMED(1000204) 表达，不是错误。
+        if (status1 in 200..299 || status1 == 409) return interpretClaim(text1)
 
         // 400/403 基本就是缺 captcha_param —— 去 WebView 拿
         if (status1 == 400 || status1 == 403) {
@@ -518,13 +520,25 @@ class RaccoonProvider(
             val (status2, text2) = httpPostJson(
                 "$host$PATH_DAILY_CLAIM", body.toString(), appHeaders(credential, account),
             )
-            if (status2 in 200..299) return interpretClaim(text2)
+            // 同上：409 already_claimed 是「今天已经领过」，属于成功
+            if (status2 in 200..299 || status2 == 409) return interpretClaim(text2)
             return ProviderActionResult.failure("daily-claim 提交失败（HTTP $status2）：${text2.take(160)}")
         }
         return null
     }
 
-    /** 解析 daily-claim 的响应；{@code claimed} 但 +0 视为今日已领。 */
+    /**
+     * 解析 daily-claim 的响应。
+     *
+     * <p>「今天已经领过」在服务端有三种表达形态，都要当成成功：</p>
+     * <ul>
+     *   <li>HTTP 200 + {@code status=claimed} + {@code granted_points=0}</li>
+     *   <li>HTTP 200 + {@code status=already_claimed}</li>
+     *   <li><b>HTTP 409</b> + {@code biz_code=POINTS_DAILY_CLAIM_ALREADY_CLAIMED}
+     *       + {@code code=1000204} —— 这一条之前被当成失败，
+     *       实测截图：{@code daily-claim 提交失败（HTTP 409）} 但实际已经签到了。</li>
+     * </ul>
+     */
     private fun interpretClaim(text: String): ProviderActionResult {
         val json = runCatching { JsonParser.parseString(text).asJsonObject }.getOrNull()
         val code = json?.get("code")?.takeIf { it.isJsonPrimitive }?.asLong ?: -1L
