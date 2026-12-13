@@ -49,6 +49,15 @@
 
         <!-- 小浣熊网页登录：独立 Activity——系统浏览器接不住 127.0.0.1 回环回调，
              内置 WebView 在跳转前拦截回调链接再换凭证（对齐智谱清言登录页模式） -->
+        <!-- 小浣熊验证码的保底承载：没有悬浮窗权限时用它自己的窗口装 WebView。
+             不需要任何权限，代价是可能有系统栏着色，但签到能完成。 -->
+        <activity
+            android:name=".ui.RaccoonCaptchaHostActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:theme="@style/Theme.AiGateway.Invisible"
+            android:configChanges="orientation|screenSize|keyboardHidden" />
+
         <activity
             android:name=".ui.RaccoonLoginActivity"
             android:exported="false"
