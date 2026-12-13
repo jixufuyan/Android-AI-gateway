@@ -1,0 +1,124 @@
+package dev.aigw.app.ui
+
+import android.annotation.SuppressLint
+import android.app.Activity
+import android.content.Context
+import android.content.Intent
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.view.View
+import android.view.ViewGroup
+import android.webkit.WebView
+import android.widget.FrameLayout
+
+/**
+ * 小浣熊验证码的**保底承载**：一个几乎透明的 Activity。
+ *
+ * <h3>为什么需要它</h3>
+ * 首选方案是把 WebView 挂 {@code TYPE_APPLICATION_OVERLAY} 悬浮窗（不改变系统栏、
+ * 不进任务栈，视觉上完全无感）。但那个窗口类型需要「显示在其他应用上层」权限，
+ * 而该权限**默认关闭**，要用户手动去系统设置开。
+ *
+ * <p>没有权限时如果还硬用同一个窗口类型，两条路会一起失败——实测：
+ * {@code permission denied for window type 2038}，签到直接不可用。</p>
+ *
+ * <p>所以这条保底路径改用 <b>Activity 自己的窗口</b>，它<b>不需要任何权限</b>。
+ * 代价是窗口背景可能参与系统栏着色（用户看到状态栏/导航条变色），
+ * 但签到能正常完成。想完全无痕请去设置页开悬浮窗权限。</p>
+ */
+class RaccoonCaptchaHostActivity : Activity() {
+
+    companion object {
+        private const val EXTRA_ROOT = "root"
+        private const val EXTRA_TOKEN = "token"
+        private const val EXTRA_DEVICE = "device"
+
+        /**
+         * 启动并等待 Activity 就绪，返回挂好的 WebView。
+         *
+         * 由 [RaccoonCaptchaRunner] 在**没有悬浮窗权限**时调用。
+         * 调用方负责之后的一切（加载页面、注入脚本、收尾）。
+         */
+        fun attach(context: Context, onReady: (WebView?) -> Unit) {
+            val app = context.applicationContext ?: context
+            pending = onReady
+            try {
+                app.startActivity(
+                    Intent(app, RaccoonCaptchaHostActivity::class.java)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                )
+            } catch (t: Throwable) {
+                pending = null
+                onReady(null)
+            }
+        }
+
+        /** 待交付的回调（同一时刻只跑一个签到）。 */
+        private var pending: ((WebView?) -> Unit)? = null
+
+        /** 收尾：让 Activity 自己结束。 */
+        fun finishHost() {
+            current?.finish()
+            current = null
+        }
+
+        private var current: RaccoonCaptchaHostActivity? = null
+    }
+
+    private var web: WebView? = null
+
+    @SuppressLint("SetJavaScriptEnabled")
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        // 窗口铺满 + 全透明：让 SDK 看到一个正常尺寸的可见容器，
+        // 同时对用户几乎不可见。alpha 不能是 0（opacity:0 会被判不可见，
+        // 验证码组件因此不初始化）。
+        window?.apply {
+            setBackgroundDrawable(android.graphics.drawable.ColorDrawable(0x00000000))
+            setDimAmount(0f)
+            statusBarColor = android.graphics.Color.TRANSPARENT
+            navigationBarColor = android.graphics.Color.TRANSPARENT
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+                isStatusBarContrastEnforced = false
+                isNavigationBarContrastEnforced = false
+            }
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+                setDecorFitsSystemWindows(false)
+            }
+            addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+
+        val wv = WebView(this)
+        wv.layoutParams = FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT,
+        )
+        wv.alpha = 0.01f
+        wv.setBackgroundColor(0x00000000)
+        wv.setLayerType(View.LAYER_TYPE_NONE, null)
+        web = wv
+        setContentView(wv)
+
+        current = this
+        val cb = pending
+        pending = null
+        cb?.invoke(wv)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        runCatching { overridePendingTransition(0, 0) }
+    }
+
+    override fun onDestroy() {
+        // 只解引用，不 destroy：SDK 可能还在跑，销毁 WebView 会把它打断。
+        // 真正的回收交给 RaccoonCaptchaRunner 的收尾逻辑。
+        web = null
+        if (current === this) {
+            current = null
+        }
+        super.onDestroy()
+    }
+}
