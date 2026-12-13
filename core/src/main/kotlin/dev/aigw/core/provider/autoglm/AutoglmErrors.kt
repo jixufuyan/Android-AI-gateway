@@ -85,18 +85,40 @@ internal object AutoglmErrors {
         return ""
     }
 
-    /** HTTP 200 信封：code==0 时返回 data 对象，否则返回 null（原因记日志）。 */
+    /**
+     * HTTP 200 信封：code 为 0（或**没有 code 字段**）时返回 data 对象。
+     *
+     * <p><b>没有 code 字段不能当成 -1</b>。原来写的是
+     * {@code root.get("code") ... ?: -1L}，于是「响应里压根没有 code」
+     * 和「code 明确是 -1」被混为一谈 —— 签到接口成功时只回
+     * {@code {"data":{"success":true,...}}} 这类结构，没有 code，
+     * 就被误判成「业务码 -1」，用户看到的就是「智谱签到成功了但提示失败」。</p>
+     *
+     * <p>现在的判定：</p>
+     * <ul>
+     *   <li>没有 code 字段 → 视为成功，继续看 data</li>
+     *   <li>code == 0 → 成功</li>
+     *   <li>code != 0 → 真的失败，如实报业务码</li>
+     * </ul>
+     */
     fun dataOf(body: String): Pair<com.google.gson.JsonObject?, String> {
         val root = runCatching { JsonParser.parseString(body).asJsonObject }.getOrNull()
             ?: return null to "响应不是 JSON：${body.take(160)}"
-        val code = root.get("code")?.takeIf { it.isJsonPrimitive }?.asLong ?: -1L
-        if (code != 0L) {
-            val msg = root.str("msg").ifEmpty { root.str("message") }
-            return null to codeMessage(code, msg)
+        val codePrim = root.get("code")?.takeIf { it.isJsonPrimitive }
+        if (codePrim != null) {
+            val code = runCatching { codePrim.asLong }.getOrNull()
+            if (code != null && code != 0L) {
+                val msg = root.str("msg").ifEmpty { root.str("message") }
+                return null to codeMessage(code, msg)
+            }
         }
+        // 没有 code 字段（或 code 是 0）：看 data
         val data = root.getAsJsonObject("data")
-            ?: return null to "响应缺少 data：${body.take(160)}"
-        return data to ""
+        if (data != null) {
+            return data to ""
+        }
+        // 连 data 都没有：顶层就是业务对象时也认（部分接口直接回扁平结构）
+        return root to ""
     }
 
     private fun tail(msg: String): String = if (msg.isEmpty()) "" else "（$msg）"
