@@ -97,7 +97,25 @@ class RaccoonCaptchaHostActivity : Activity() {
                 setDecorFitsSystemWindows(false)
             }
             addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            // ★ 关键：窗口必须**不拦截触摸**。
+            //
+            // 这是一个全屏窗口，如果可触摸，它会把主界面（含批量签到结果弹窗）
+            // 的所有点击都吃掉 —— 用户看到弹窗出现了，但「知道了」点不动。
+            // 实测就是这个现象。
+            //
+            // FLAG_NOT_TOUCHABLE 让触摸事件穿透到下层窗口，
+            // 验证码需要的触摸由 WebView.dispatchTouchEvent 内部注入，不依赖系统分发。
+            addFlags(android.view.WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE)
+            addFlags(android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE)
         }
+
+        // 窗口保持**全屏**（不缩成 1×1）：
+        // WebView 需要一个真实尺寸的渲染表面，1×1 会让它不绘制，
+        // 验证码 SDK 也就不会初始化。全屏 + 完全透明 + NOT_TOUCHABLE，
+        // 视觉上看不见、触摸也穿透到下层界面。
+        //
+        // 之所以不缩窗口，是因为「不可见」和「不渲染」是两件事：
+        // alpha/透明只是画不出来，尺寸为 0 则根本不创建渲染表面。
 
         // 这里**不**自己建 WebView：只把自己（带主题的 Context）交给调用方，
         // 由它决定挂悬浮窗还是挂在这个 Activity 上。
