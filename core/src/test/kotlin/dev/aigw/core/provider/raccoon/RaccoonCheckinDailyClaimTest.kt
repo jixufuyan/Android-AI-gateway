@@ -355,6 +355,30 @@ class RaccoonCheckinDailyClaimTest {
         }
     }
 
+    @Test
+    fun `每日领取卡片显示已领时不再判失败`() {
+        // 真实场景：账号已被官方客户端/别的程序签过，WebView 验证码跑不出来，
+        // setting_info 的 daily_point_claim.status 不是 claimable → 今日已领
+        val server = startServer()
+        server.json(PREPARE_PATH, """{"code":0,"data":{"claim_token":"tok1"}}""")
+        server.json(CLAIM_PATH, """{"code":1000201,"message":"captcha required"}""")
+        server.json(
+            SETTING_INFO_PATH,
+            """{"code":0,"data":{"daily_point_claim":{"enabled":true,"status":"claimed"}}}""",
+        )
+        server.json(BILLS_PATH, """{"code":0,"data":{"items":[]}}""")
+        try {
+            val base = "http://127.0.0.1:${server.address.port}"
+            val hooks = ProviderHooks(webCheckin = WebCheckinBridge { _, _, _, _ -> null })
+            val result = RaccoonProvider(host = base, hooks = hooks)
+                .performAction(account(), ACTION_CHECKIN, JsonObject())
+            assertTrue(result.ok, "卡片显示已领就不能报失败：${result.message}")
+            assertTrue(result.message.contains("已领"), result.message)
+        } finally {
+            server.stop(0)
+        }
+    }
+
     // ------------------------------------------------------------------ 端点常量
 
     @Test

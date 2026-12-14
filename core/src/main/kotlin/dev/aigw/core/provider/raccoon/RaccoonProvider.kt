@@ -649,11 +649,21 @@ class RaccoonProvider(
             }
             val after = todayGrantedPoints(credential)
             val data = payload?.objOrNull("data")
+            // 官方「每日领取」卡片的状态（data.daily_point_claim.{enabled,status}）：
+            // 不是 claimable 就说明今天已被领过——很可能是官方客户端/别的程序领的。
+            // 这是「接口说已领」级别的确定证据，不需要再拿验证码去领一遍，
+            // 更不能因为验证码没跑出来就判「签到失败」（用户实测场景）。
+            val dailyStatus = data?.objOrNull("daily_point_claim")
+                ?.stringOrNull("status").orEmpty()
+            val alreadyClaimed = dailyStatus in setOf(
+                "claimed", "done", "completed", "finished", "already_claimed",
+            ) || dailyStatus.contains("已领")
             val triggered = data?.boolOrNull("point_grant_popups") == true ||
                 data?.boolOrNull("point_grant_toast") == true
             when {
                 after > before -> ProviderActionResult.success("签到成功，+${after - before} 积分")
                 after > 0 -> ProviderActionResult.success("今日已领取（今日共 +$after 积分）")
+                alreadyClaimed -> ProviderActionResult.success("今日已领取（每日领取卡片显示已领）")
                 triggered -> ProviderActionResult.success("已触发每日发放")
                 requireEvidence -> ProviderActionResult.failure(
                     "签到需要人机验证（WebView 未完成验证），每日发放也未查到新入账",
