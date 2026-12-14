@@ -94,8 +94,15 @@ fun ProviderDetailScreen(
             onLoginWebView = {
                 id ->
                 if (id == "chatglm") {
-                    // 智谱清言：独立 Activity 自己清旧登录态，不走 cookie 罐预清
-                    chatglmLoginLauncher.launch(Intent(context, ChatglmLoginActivity::class.java))
+                    // 智谱清言：独立 Activity 自己清旧登录态，不走 cookie 罐预清。
+                    // 把已导入账号的 uid 一起带过去：轮询到的还是旧账号时不自动返回，
+                    // 否则一打开就被旧登录态顶回去（重复导入同一账号），永远加不了新账号
+                    val intent = Intent(context, ChatglmLoginActivity::class.java)
+                    intent.putExtra(
+                        ChatglmLoginActivity.EXTRA_EXISTING_UIDS,
+                        accounts.joinToString(",") { it.uid },
+                    )
+                    chatglmLoginLauncher.launch(intent)
                 } else if (id == "raccoon") {
                     // 小浣熊：内置 WebView（系统浏览器接不住 127.0.0.1 回环回调）
                     raccoonLoginLauncher.launch(Intent(context, RaccoonLoginActivity::class.java))

@@ -42,6 +42,9 @@ class ChatglmLoginActivity : Activity() {
     companion object {
         const val EXTRA_PAYLOAD = "payload"
 
+        /** 已导入账号的 uid 清单（逗号分隔）：轮询到重复账号时不自动返回。 */
+        const val EXTRA_EXISTING_UIDS = "existingUids"
+
         const val LOGIN_URL = "https://agentmore.chatglm.cn"
         private const val USER_INFO_URL = "https://agentmore.chatglm.cn/chatglm/user-api/user/info"
         private const val CUR_TS_URL = "https://agentmore.chatglm.cn/chatglm/operation-api/config/cur_ts"
@@ -62,6 +65,10 @@ class ChatglmLoginActivity : Activity() {
     private val handler = Handler(Looper.getMainLooper())
     /** 上次验活被拒/已返回的 token：同一 token 不重复提交（匿名 token 会被站点主动下发）。 */
     private var lastRejected = ""
+    /** 上次验活通过但属于「已导入账号」的 token：不再反复验活刷屏。 */
+    private var lastDuplicate = ""
+    /** 已导入账号的 uid 集合：命中就不自动返回（本页的使命是**加新账号**）。 */
+    private var knownUids: Set<String> = emptySet()
     private var validating = false
     private var finishing = false
 
@@ -122,7 +129,7 @@ class ChatglmLoginActivity : Activity() {
             // 跟随主题主色（深色模式自动切换），解析失败回退旧金色
             setTextColor(themeAccent())
             setPadding(dp(12), dp(8), dp(4), dp(8))
-            setOnClickListener { detectTokens() }
+            setOnClickListener { detectTokens(manual = true) }
         })
         root.addView(bar, ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
 
@@ -165,38 +172,65 @@ class ChatglmLoginActivity : Activity() {
         root.addView(webView, ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
         setContentView(root)
 
-        // 不清 cookie/localStorage：每次打开都重置设备身份，风控更容易把
-        // 「获取验证码」打到 429（Too Many Requests）。保留既有登录态——
-        // 若站点还记得有效 token，轮询会直接自动返回；否则用户手动登录。
+        // 只清**旧账号的鉴权 cookie**（chatglm_token / chatglm_refresh_token），
+        // 保留 localStorage 的 chatglm-deid 与其它 cookie —— 重置设备身份会把
+        // 「获取验证码」打到 429（Too Many Requests）。
+        // 不清鉴权 cookie 的真实故障：一打开页面，3 秒内轮询就把旧账号验活
+        // 自动返回（重复导入同一账号），用户根本没机会登录新账号。
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true)
+        val cm = CookieManager.getInstance()
+        for (url in COOKIE_URLS) {
+            cm.setCookie(url, "chatglm_token=; Max-Age=0; Path=/")
+            cm.setCookie(url, "chatglm_refresh_token=; Max-Age=0; Path=/")
+        }
+        cm.flush()
+        knownUids = intent?.getStringExtra(EXTRA_EXISTING_UIDS)
+            ?.split(",")?.map { it.trim() }?.filter { it.isNotEmpty() }?.toSet().orEmpty()
         stateView.text = "登录后自动完成导入；获取验证码报 429 = 上游短信限频，请等几分钟再试"
         webView.loadUrl(LOGIN_URL)
 
         handler.postDelayed(poll, POLL_FIRST_DELAY_MS)
     }
 
-    /** 双域 cookie + localStorage 兑底；拿到新 token 先页内验活，通过才返回。 */
-    private fun detectTokens() {
+    /**
+     * 双域 cookie + localStorage 兑底；拿到新 token 先页内验活，通过才返回。
+     *
+     * @param manual 右上「已完成登录」触发：显式动作放行重复账号（覆盖导入）。
+     *   自动轮询只认**新账号** —— 本页的使命是加新号，重复账号自动返回等于
+     *   一打开就被旧登录态顶回去，永远加不了新账号（真实故障）。
+     */
+    private fun detectTokens(manual: Boolean = false) {
         if (finishing || validating) return
         val merged = mergedCookies()
         val token = cookieValue(merged, "chatglm_token")
-        if (token.isEmpty() || token == lastRejected) return
+        if (token.isEmpty()) return
+        if (!manual && (token == lastRejected || token == lastDuplicate)) return
         validating = true
         stateView.text = "检测到登录态，正在验证…"
         Thread {
-            val ok = validateToken(token)
+            val uid = validateUid(token)
             handler.post {
                 validating = false
                 if (finishing || isFinishing) return@post
-                if (ok) {
-                    stateView.text = "登录态有效，正在返回…"
-                    fetchDeidAndReturn(token, cookieValue(merged, "chatglm_refresh_token"))
-                } else {
-                    // 站点对未登录访客也下发匿名 token：验活不过就留在页内让用户继续登录，
-                    // 绝不自动退出（真实踩过：一进页就退，提示凭证无效）
-                    lastRejected = token
-                    stateView.text = "尚未登录或登录态已过期，请在页面里完成登录后自动返回"
+                when {
+                    uid != null && !manual && uid in knownUids -> {
+                        // 还是已添加的账号：不自动返回，给出明确出路
+                        lastDuplicate = token
+                        stateView.text =
+                            "页面里登录的还是已添加的账号（$uid）：要加新账号请退出登录后" +
+                                "用新账号登录；确实要导入当前账号，点右上「已完成登录」"
+                    }
+                    uid != null -> {
+                        stateView.text = "登录态有效，正在返回…"
+                        fetchDeidAndReturn(token, cookieValue(merged, "chatglm_refresh_token"))
+                    }
+                    else -> {
+                        // 站点对未登录访客也下发匿名 token：验活不过就留在页内让用户继续登录，
+                        // 绝不自动退出（真实踩过：一进页就退，提示凭证无效）
+                        lastRejected = token
+                        stateView.text = "尚未登录或登录态已过期，请在页面里完成登录后自动返回"
+                    }
                 }
             }
         }.start()
@@ -206,8 +240,11 @@ class ChatglmLoginActivity : Activity() {
      * 页内验活：GET user/info 拿 member_info.left_score 才算真登录态。
      * 请求需要签名头（X-Timestamp 校准 + 校验位替换 + X-Sign md5），
      * 与 core 的 ChatglmHttp 同一套算法。
+     *
+     * @return 有效登录态返回账号 uid（与 core 的 importCredentials 同一派生规则，
+     *  保证能和账号池里的 uid 对上）；无效返回 null。
      */
-    private fun validateToken(token: String): Boolean {
+    private fun validateUid(token: String): String? {
         return try {
             val conn = (URL(USER_INFO_URL).openConnection() as HttpURLConnection).apply {
                 connectTimeout = 15_000
@@ -222,14 +259,18 @@ class ChatglmLoginActivity : Activity() {
                 }
             }.getOrNull().orEmpty()
             runCatching { conn.disconnect() }
-            if (code !in 200..299) return false
+            if (code !in 200..299) return null
             val result = com.google.gson.JsonParser.parseString(body).asJsonObject
-                .getAsJsonObject("result") ?: return false
-            val member = result.getAsJsonObject("member_info") ?: return false
+                .getAsJsonObject("result") ?: return null
+            val member = result.getAsJsonObject("member_info") ?: return null
             val score = member.get("left_score")?.takeIf { it.isJsonPrimitive }?.asDouble
-            score != null && score >= 0
+            if (score == null || score < 0) return null
+            // uid 派生规则与 core ChatglmProvider.importCredentials 保持一致：
+            // 那边取不到 user_id 时用 token 摘要兜底，两边必须同款才能比对
+            member.get("user_id")?.takeIf { it.isJsonPrimitive }?.asString.orEmpty()
+                .ifEmpty { "token-" + Integer.toHexString(token.hashCode()) }
         } catch (_: Exception) {
-            false
+            null
         }
     }
 
