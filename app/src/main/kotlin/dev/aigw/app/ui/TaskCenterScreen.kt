@@ -100,7 +100,7 @@ fun TaskCenterScreen(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             Text(
-                text = "网关服务运行时每天首次巡检自动签到（全部成功当天不再跑，部分失败 1 小时后重试）；试跑会立即走一遍完整链路，结果写进日志页。",
+                text = "网关服务运行时每天首次巡检自动签到（全部成功当天不再跑，部分失败 1 小时后重试）；试跑立即执行一轮：今天已成功签到的按本地记录秒回跳过，其余走完整链路，结果写进日志页。",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )

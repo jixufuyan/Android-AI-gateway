@@ -44,6 +44,7 @@ import dev.aigw.core.usage.RequestLog
 import dev.aigw.core.usage.StorageAudit
 import dev.aigw.core.usage.StorageReport
 import dev.aigw.core.usage.UsageStats
+import dev.aigw.core.util.startOfDay
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
@@ -1192,11 +1193,33 @@ class GatewayEngine(
         val ordered = targets.distinctBy { it.providerId to it.uid }
         if (ordered.isEmpty()) return emptyList()
 
-        val results = runBounded(ordered, parallelism, onDone = { done, index ->
+        // 签到快路径：今天已成功的账号直接回执，不再打上游（小浣熊连 WebView 验证码都不进）。
+        // 本地网关同款语义（checkedInToday → continue）：批量签到「快」就快在这里。
+        val (doneToday, todo) = if (action == ACTION_CHECKIN) {
+            ordered.partition { checkinDoneToday(it.providerId, it.uid) }
+        } else {
+            emptyList<BatchTarget>() to ordered
+        }
+        val skipped = doneToday.map { target ->
+            BatchActionResult(
+                target.providerId,
+                target.uid,
+                pool.account(target.providerId, target.uid)?.nickname ?: "",
+                true,
+                "今日已签到（本地记录，跳过）",
+            )
+        }
+
+        val results = runBounded(todo, parallelism, onDone = { done, index ->
             if (onProgress != null) {
-                val target = ordered[index]
+                val target = todo[index]
                 val nickname = pool.account(target.providerId, target.uid)?.nickname ?: ""
-                onProgress(BatchProgress(done, ordered.size, target.providerId, target.uid, nickname))
+                onProgress(
+                    BatchProgress(
+                        done + skipped.size, ordered.size,
+                        target.providerId, target.uid, nickname,
+                    ),
+                )
             }
         }) { target ->
             // 单个账号抛异常也不能拖垮整批：就地转成失败结果。
@@ -1218,10 +1241,13 @@ class GatewayEngine(
         }
 
         // 批量结束后统一刷一次额度，替掉原先「每个账号动作成功后立刻补刷」的逐账号额外请求。
-        // 只刷动作成功、余额可能已变的账号：失败的账号余额没动，再打一次上游只会徒增噪音与风控。
+        // 只刷动作成功、余额可能已变的账号：失败的账号余额没动，再打一次上游只会徒增噪音与风控；
+        // 跳过的账号刚签过、额度已刷过，同样不重复打。
         val succeeded = results.filter { it.ok }.map { BatchTarget(it.providerId, it.uid) }
         if (succeeded.isNotEmpty()) refreshCreditsBounded(succeeded, parallelism)
-        return results
+        // 按传入顺序回执（跳过的排回原位），调用方按位置展示不受影响
+        val byKey = (skipped + results).associateBy { it.providerId to it.uid }
+        return ordered.mapNotNull { byKey[it.providerId to it.uid] }
     }
 
     /**
@@ -1276,8 +1302,26 @@ class GatewayEngine(
         val provider = registry.get(providerId) ?: return ProviderActionResult.failure("未知供应商")
         val stored = pool.account(providerId, uid) ?: return ProviderActionResult.failure("账号不存在")
         val account = freshAccount(provider, stored)
-        return provider.performAction(account, action, payload)
+        val result = provider.performAction(account, action, payload)
+        // 签到成功记台账：当天后续的批量/自动签到走快路径，不再重复打上游。
+        // 与本地网关 `checkedInToday → continue` 同语义 —— 批量签到快就快在这里。
+        if (action == ACTION_CHECKIN && result.ok && !result.unsupported) {
+            store.write(checkinDoneKey(providerId, uid), startOfDay(nowMillis()).toString())
+        }
+        return result
     }
+
+    /** 台账键：该账号「今天已成功签到」。 */
+    private fun checkinDoneKey(providerId: String, uid: String) = "checkin/done/$providerId/$uid"
+
+    /**
+     * 今天是否已成功签到（本地台账）。
+     *
+     * 只认**本机今天**的记录：换机/清数据/跨天都没有台账 → 走完整链路，
+     * 不会因为「以为签过」而漏签。单账号手动签到按钮永远走完整链路（排障口子）。
+     */
+    fun checkinDoneToday(providerId: String, uid: String): Boolean =
+        store.read(checkinDoneKey(providerId, uid))?.toLongOrNull() == startOfDay(nowMillis())
 
     /**
      * 非对话路径（动作 / 模型目录）的凭证保鲜：临期则刷新并回存账号池，返回实际该用的账号。

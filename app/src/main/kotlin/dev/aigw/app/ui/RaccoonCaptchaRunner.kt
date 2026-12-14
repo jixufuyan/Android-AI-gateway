@@ -60,6 +60,15 @@ object RaccoonCaptchaRunner {
     private const val LOCAL_ORIGIN = "https://localhost/"
 
     private val lock = Any()
+
+    /**
+     * 串行闸：同一时刻只跑一个验证码会话。
+     *
+     * 之前并发进来会互相清空 latch（后到的顶掉先到的，先到的被空结果收口），
+     * 一次撞车 = 一轮 WebView 白跑 + 上层重试再跑一轮 —— 批量签到慢就有它一份。
+     * 现在后到的排队等前一个跑完再起，每个会话各得其所。
+     */
+    private val solveGate = Any()
     private var latch: CountDownLatch? = null
     private var result: String? = null
 
@@ -68,7 +77,10 @@ object RaccoonCaptchaRunner {
      *
      * **必须在后台线程调用** —— 它会阻塞到验证码完成或超时。
      */
-    fun solve(context: Context, root: String, token: String, deviceId: String): String? {
+    fun solve(context: Context, root: String, token: String, deviceId: String): String? =
+        synchronized(solveGate) { solveLocked(context, root, token, deviceId) }
+
+    private fun solveLocked(context: Context, root: String, token: String, deviceId: String): String? {
         val app = context.applicationContext ?: context
         if (token.isEmpty()) {
             Log.w(TAG, "缺少 access_token")
@@ -76,8 +88,6 @@ object RaccoonCaptchaRunner {
         }
         val l: CountDownLatch
         synchronized(lock) {
-            // 上一个还没收尾：直接放行（它的结果会因 latch 被替换而丢弃）
-            latch?.countDown()
             result = null
             l = CountDownLatch(1)
             latch = l
