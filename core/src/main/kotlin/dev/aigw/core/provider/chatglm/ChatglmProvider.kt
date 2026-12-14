@@ -377,6 +377,22 @@ class ChatglmProvider(
         else -> ProviderActionResult.unsupported(action)
     }
 
+    /**
+     * 智谱清言每日签到：POST {@code daily_login_score}。
+     *
+     * <p>**必须解析业务码**，不能只看 HTTP 状态码。对照本地网关
+     * {@code checkinChatglm}（实测可用）：</p>
+     * <ul>
+     *   <li>{@code status == 10001} → 今日已领（不是失败）</li>
+     *   <li>{@code status == 0} 或 {@code 200} → 签到成功，
+     *       {@code result.score} 是本次到账积分</li>
+     *   <li>其它 → 真的失败，如实报状态码与消息</li>
+     * </ul>
+     *
+     * <p>之前这里只看 {@code res.isOk}（HTTP 2xx）就报成功、否则报失败，
+     * 服务端用 HTTP 200 + 业务码表达「已领/失败」时完全判不出来 ——
+     * 用户看到的就是「智谱签不了」或「业务码 -1」。</p>
+     */
     private fun checkin(account: ProviderAccount): ProviderActionResult {
         val parsed = parseOrNull(account) ?: return ProviderActionResult.failure("账号凭证无法解析")
         val http = httpFor(parsed)
@@ -388,7 +404,28 @@ class ChatglmProvider(
         if (!res.isOk) {
             return ProviderActionResult.failure("签到失败（HTTP ${res.status}）：${res.body.take(160)}")
         }
-        return ProviderActionResult.success("签到请求已完成：${res.body.take(120)}")
+        val root = runCatching { JsonParser.parseString(res.body).asJsonObject }.getOrNull()
+            ?: return ProviderActionResult.success("签到请求已完成：${res.body.take(120)}")
+        // 兼容 code / status 两种字段名（智谱不同接口用不同名字）
+        val statusPrim = root.get("status")?.takeIf { it.isJsonPrimitive }
+            ?: root.get("code")?.takeIf { it.isJsonPrimitive }
+        val status = statusPrim?.let { runCatching { it.asInt }.getOrNull() }
+        if (status == 10001) {
+            return ProviderActionResult.success("今天已签到")
+        }
+        if (status != null && status != 0 && status != 200) {
+            val msg = root.get("message")?.takeIf { it.isJsonPrimitive }?.asString
+                ?: root.get("msg")?.takeIf { it.isJsonPrimitive }?.asString.orEmpty()
+            return ProviderActionResult.failure(
+                "签到未成功（status=$status）" + if (msg.isEmpty()) "" else "：$msg",
+            )
+        }
+        val result = root.getAsJsonObject("result")
+        val score = result?.get("score")?.takeIf { it.isJsonPrimitive }
+            ?.let { runCatching { it.asInt }.getOrNull() } ?: 0
+        return ProviderActionResult.success(
+            if (score > 0) "签到成功，获得 $score 积分" else "签到成功",
+        )
     }
 
     // ------------------------------------------------------------------ 工具
