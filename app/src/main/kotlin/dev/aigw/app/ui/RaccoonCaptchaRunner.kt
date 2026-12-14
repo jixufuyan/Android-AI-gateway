@@ -178,16 +178,43 @@ object RaccoonCaptchaRunner {
             web = wv
             configure(wv)
 
-            // ★ 优先用 **Activity 承载**，与 Java 版保持一致。
+            // ★ 承载方式：**悬浮窗优先，Activity 兜底**。
             //
-            // 为什么不优先用悬浮窗：Java 版（本地网关 1.6.70）验证能跑通的方案
-            // 就是「Activity + setContentView(WebView)」。Kotlin 版之前走悬浮窗
-            // （TYPE_APPLICATION_OVERLAY），验证码一直拿不到 —— 两者差的不只是
-            // 承载方式，还包括 WebView 的窗口附属关系与渲染上下文。
+            // 为什么悬浮窗优先：它不占 Activity 窗口、不参与系统栏着色，
+            // 用户完全看不到痕迹（本地网关也是这个思路）。
+            // 用 Activity 承载会全屏占位，实测会让状态栏变黑一块。
             //
-            // 悬浮窗留着作为「Activity 挂不上」时的兜底：它需要
-            // SYSTEM_ALERT_WINDOW 权限，而且视觉上更无感，但可靠性不如 Activity。
-            Log.i(TAG, "用 Activity 承载 WebView（与 Java 版一致，可靠性最高）")
+            // 关键前提：WebView 必须用**带主题的 context**（host）创建 ——
+            // 之前用 Application context 时脚本跑不起来，这才是拿不到 param 的
+            // 真正原因；承载方式本身不是。
+            val wm = context.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
+            if (wm != null && canDrawOverlays()) {
+                val flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+                val lp = WindowManager.LayoutParams(
+                    WindowManager.LayoutParams.MATCH_PARENT,
+                    WindowManager.LayoutParams.MATCH_PARENT,
+                    WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                    flags,
+                    PixelFormat.TRANSLUCENT,
+                ).apply {
+                    gravity = Gravity.TOP or Gravity.START
+                    dimAmount = 0f
+                }
+                val ok = runCatching { wm.addView(wv, lp) }.isSuccess
+                if (ok) {
+                    Log.i(TAG, "用悬浮窗承载 WebView（不改变系统栏）")
+                    added = true
+                    beginInject(wv)
+                    return
+                }
+                Log.w(TAG, "悬浮窗添加失败，改用 Activity 承载")
+            }
+
+            // 兜底：挂到宿主 Activity（没有悬浮窗权限时走这条）
+            Log.i(TAG, "用 Activity 承载 WebView（兜底，可能看到系统栏变色）")
             host.setContentView(wv)
             attachedInActivity = true
             beginInject(wv)
@@ -449,6 +476,8 @@ object RaccoonCaptchaRunner {
         append("if(o1&&o1.parentNode)o1.parentNode.removeChild(o1);")
         append("var o2=document.getElementById('sendCodeButton');")
         append("if(o2&&o2.parentNode)o2.parentNode.removeChild(o2);")
+        // 窗口可能被缩到 1×1（为了不遮挡界面），但 SDK 会检查挂载点的
+        // offsetWidth/offsetHeight。显式给容器固定尺寸，不依赖视口。
         append("var d=document.createElement('div');d.id='captcha-element';")
         append("d.style.cssText='position:fixed;left:0;top:0;width:360px;height:44px;z-index:2147483000;';")
         append("document.body.appendChild(d);")
