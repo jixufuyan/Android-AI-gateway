@@ -37,8 +37,12 @@ internal class ChatglmStreamResult(
  * - X-Request-Id / X-Nonce / X-Sign 是**一次性**字段：重连必须重新签发，
  *   复用旧头等于重放 nonce，上游必判 400/40014；
  * - Content-Type 必须是 `application/json;charset=utf-8`（无空格），上游做指纹校验。
+ *
+ * [account] 是**可变**的：实例按 uid 缓存复用（保留服务器时间校准），
+ * 而令牌是双 rotate 的——刷新后必须把新账号同步进来，否则默认 Bearer 永远是
+ * 旧令牌，401 → 刷新 → 重试还是旧令牌 → **恒失败**（签到/额度全挂）。
  */
-internal class ChatglmHttp(private val account: ChatglmAccount) {
+internal class ChatglmHttp(@Volatile var account: ChatglmAccount) {
 
     private var tsOffset = 0L
     private var tsSynced = false

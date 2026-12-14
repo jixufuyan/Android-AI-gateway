@@ -39,6 +39,9 @@ object DumateLoginWeb {
      */
     val COOKIE_SOURCES = listOf(
         "https://console.bce.baidu.com/ai/",
+        // 2026-12 起搭子官网迁到 dumate.baidu.com（www.dumate.cn/app 301 过去），
+        // 积分/签到接口在新域才有真响应，cookie 必须覆盖它
+        "https://dumate.baidu.com/app",
         "https://www.dumate.cn/app",
         "https://dumate.cn",
         "https://m.baidu.com",
@@ -55,6 +58,8 @@ object DumateLoginWeb {
         "https://console.bce.baidu.com/",
         // 搭子应用页：进一次应用，服务端才会认「这个会话确实访问过搭子」
         "https://console.bce.baidu.com/ai/#/app/dumate/overview",
+        // 搭子官方站（现域）：/api/dumate/* 业务接口挂在它下面
+        "https://dumate.baidu.com/app",
     )
 
     /**

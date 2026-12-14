@@ -80,11 +80,16 @@ class DumateLoginWebTest {
     }
 
     @Test
-    fun `补救地址是两步：控制台首页之后才是搭子应用页`() {
-        // 控制台会话在首页就会种下，但搭子应用页要会话才不 401，顺序不能反
-        assertEquals(2, DumateLoginWeb.SETTLE_URLS.size, "补救步数应当是 2")
+    fun `补救地址是三步：控制台首页之后才是搭子应用页和现域`() {
+        // 控制台会话在首页就会种下，但搭子应用页要会话才不 401，顺序不能反；
+        // 第三步进 dumate.baidu.com/app（官网现域），/api/dumate/* 业务接口挂在它下面
+        assertEquals(3, DumateLoginWeb.SETTLE_URLS.size, "补救步数应当是 3")
         assertTrue(DumateLoginWeb.SETTLE_URLS[0].trimEnd('/') == "https://console.bce.baidu.com")
         assertTrue(DumateLoginWeb.SETTLE_URLS[1].contains("app/dumate"))
+        assertTrue(
+            DumateLoginWeb.SETTLE_URLS[2].startsWith("https://dumate.baidu.com"),
+            DumateLoginWeb.SETTLE_URLS[2],
+        )
     }
 
     @Test

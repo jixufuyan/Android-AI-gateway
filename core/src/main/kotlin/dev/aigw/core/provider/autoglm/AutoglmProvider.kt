@@ -345,7 +345,17 @@ class AutoglmProvider(
             return ProviderActionResult.failure("签到失败（HTTP ${res.status}）")
         }
         val (data, error) = AutoglmErrors.dataOf(res.body)
-        if (data == null) return ProviderActionResult.failure(error)
+        if (data == null) {
+            // 「今日已签到/任务已完成」在部分账号上走错误信封（HTTP 200 + 业务码 + 文案），
+            // 是幂等成功不是失败：手动批量签到重复点最常见
+            val text = res.body
+            if (text.contains("已签") || text.contains("已完成") || text.contains("已领取") ||
+                text.contains("already", ignoreCase = true) || text.contains("completed", ignoreCase = true)
+            ) {
+                return ProviderActionResult.success("今天已签到")
+            }
+            return ProviderActionResult.failure(error)
+        }
         if (data.bool("already_completed")) return ProviderActionResult.success("今天已签到")
         val reward = data.get("reward_points")?.takeIf { it.isJsonPrimitive }?.asDouble ?: 0.0
         // success 字段存在且为 true → 明确成功
@@ -362,6 +372,12 @@ class AutoglmProvider(
             return ProviderActionResult.success(
                 if (reward > 0) "签到成功，获得 ${reward.toLong()} 积分" else "签到已完成",
             )
+        }
+        // success=false 但文案是「已签到/已完成」→ 幂等成功
+        if (res.body.contains("已签") || res.body.contains("已完成") || res.body.contains("已领取") ||
+            res.body.contains("already", ignoreCase = true)
+        ) {
+            return ProviderActionResult.success("今天已签到")
         }
         return ProviderActionResult.failure("签到未成功：${res.body.take(160)}")
     }

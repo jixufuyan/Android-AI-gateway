@@ -20,6 +20,7 @@ import dev.aigw.core.provider.StreamingChatCall
 import dev.aigw.core.provider.UpstreamError
 import dev.aigw.core.provider.isStreamingBody
 import dev.aigw.core.provider.requestedModelOf
+import dev.aigw.core.util.objOrNull
 import dev.aigw.core.util.stringOrNull
 import java.util.concurrent.ConcurrentHashMap
 
@@ -416,22 +417,33 @@ class ChatglmProvider(
         if (status != null && status != 0 && status != 200) {
             val msg = root.get("message")?.takeIf { it.isJsonPrimitive }?.asString
                 ?: root.get("msg")?.takeIf { it.isJsonPrimitive }?.asString.orEmpty()
+            // 「已领取/已签到」是幂等成功，不是失败：手动批量签到重复点最常见
+            if (msg.contains("已领取") || msg.contains("已签到") || msg.contains("已发放") ||
+                msg.contains("already", ignoreCase = true)
+            ) {
+                return ProviderActionResult.success("今天已签到")
+            }
             return ProviderActionResult.failure(
                 "签到未成功（status=$status）" + if (msg.isEmpty()) "" else "：$msg",
             )
         }
-        val result = root.getAsJsonObject("result")
-        val score = result?.get("score")?.takeIf { it.isJsonPrimitive }
-            ?.let { runCatching { it.asInt }.getOrNull() } ?: 0
+        // result / data 两种信封都要认；字段不是对象时不能 getAsJsonObject（会抛 ClassCast）
+        val result = root.objOrNull("result") ?: root.objOrNull("data") ?: root
+        val score = result.get("score")?.takeIf { it.isJsonPrimitive }
+            ?.let { runCatching { it.asDouble }.getOrNull() } ?: 0.0
         return ProviderActionResult.success(
-            if (score > 0) "签到成功，获得 $score 积分" else "签到成功",
+            if (score > 0) "签到成功，获得 ${score.toLong()} 积分" else "签到成功",
         )
     }
 
     // ------------------------------------------------------------------ 工具
 
     private fun httpFor(parsed: ChatglmAccount): ChatglmHttp =
-        https.getOrPut(parsed.uid) { ChatglmHttp(parsed) }
+        https.getOrPut(parsed.uid.ifEmpty { parsed.token.take(24) }) { ChatglmHttp(parsed) }
+            .also {
+                // 每次都同步最新账号：缓存实例的默认 Bearer 跟着令牌轮换走
+                it.account = parsed
+            }
 
     private fun parseOrNull(account: ProviderAccount): ChatglmAccount? =
         runCatching { ChatglmAccount.parse(account.secret) }.getOrNull()

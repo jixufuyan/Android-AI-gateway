@@ -1,0 +1,107 @@
+package dev.aigw.core.provider.dumate
+
+import dev.aigw.core.provider.ProviderAccount
+import dev.aigw.core.provider.ProviderHooks
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertNotNull
+import kotlin.test.assertTrue
+
+/**
+ * 双域兜底回归（2026-12 官网迁域事故）。
+ *
+ * 真实故障：百度搭子官网从 www.dumate.cn 迁到 dumate.baidu.com 后，旧域的
+ * `quota_overview` 被 BFE 拆掉 —— 回 **HTTP 200 + Content-Length: 0**。
+ * 只看 HTTP 状态码的实现会把空体当成功，解析不出任何积分字段 →
+ * 用户看到「百度无法读取已有积分」。
+ *
+ * 这里用两个本地假上游分别扮演「旧域（200 空体）」与「新域（正常数据）」，
+ * 验证额度读取会自动换域并解析出积分。
+ */
+class DumateDomainFallbackTest {
+
+    private fun account() = ProviderAccount(
+        providerId = DumateProvider.ID,
+        uid = "u-123",
+        nickname = "测试号",
+        secret = DumateAccount(
+            uid = "u-123",
+            cookie = "BDUSS=abc; STOKEN=def",
+            nickname = "测试号",
+            token = "tk-ok",
+            tokenExpiresAtMillis = 0L,
+            createdAtMillis = 0L,
+        ).toSecret(),
+    )
+
+    @Test
+    fun `旧域额度接口回 200 空体时自动换新域读出积分`() {
+        val dead = FakeDumateUpstream().start() // 扮演旧域：quota 回 200 空体
+        val live = FakeDumateUpstream().start() // 扮演新域：quota 正常
+        dead.quotaBody = ""
+        live.quotaBody =
+            """{"code":0,"result":{"totalPoints":"28700.00","usedPoints":"338.42","isSubscribed":true}}"""
+        try {
+            val provider = DumateProvider(
+                hooks = ProviderHooks(),
+                endpoints = DumateEndpoints(
+                    webBase = dead.endpoints.webBase,
+                    webBaseAlt = live.endpoints.webBase,
+                ),
+            )
+            val credit = assertNotNull(provider.creditInfo(account()))
+            assertTrue(credit.known, credit.detail)
+            // 28700.00 - 338.42 = 28361.58 → 余额按整数展示（向下取整）
+            assertEquals(28361L, credit.balance, credit.detail)
+        } finally {
+            dead.stop()
+            live.stop()
+        }
+    }
+
+    @Test
+    fun `旧域被 BFE 拦 403 时签到换新域仍能领`() {
+        val dead = FakeDumateUpstream().start()
+        val live = FakeDumateUpstream().start()
+        dead.bonusStatus = 403
+        dead.bonusBody = """{"error":"forbidden"}"""
+        live.bonusBody = """{"code":0,"result":{"points":500}}"""
+        try {
+            val provider = DumateProvider(
+                hooks = ProviderHooks(),
+                endpoints = DumateEndpoints(
+                    webBase = dead.endpoints.webBase,
+                    webBaseAlt = live.endpoints.webBase,
+                ),
+            )
+            val result = provider.performAction(
+                account(), dev.aigw.core.provider.ACTION_CHECKIN, com.google.gson.JsonObject(),
+            )
+            assertTrue(result.ok, result.message)
+            assertTrue(result.message.contains("500"), result.message)
+        } finally {
+            dead.stop()
+            live.stop()
+        }
+    }
+
+    @Test
+    fun `重复签到回已领取文案判成功而不是失败`() {
+        val upstream = FakeDumateUpstream().start()
+        upstream.bonusStatus = 400
+        upstream.bonusBody = """{"code":5001,"message":"今日已领取"}"""
+        try {
+            val provider = DumateProvider(
+                hooks = ProviderHooks(),
+                endpoints = upstream.endpoints,
+            )
+            val result = provider.performAction(
+                account(), dev.aigw.core.provider.ACTION_CHECKIN, com.google.gson.JsonObject(),
+            )
+            assertTrue(result.ok, result.message)
+            assertTrue(result.message.contains("已签到") || result.message.contains("已领取"), result.message)
+        } finally {
+            upstream.stop()
+        }
+    }
+}

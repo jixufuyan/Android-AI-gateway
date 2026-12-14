@@ -10,8 +10,20 @@ package dev.aigw.core.provider.dumate
  */
 internal object DumateConstants {
 
-    /** 网页站点：cookie 换 token、积分/签到等业务接口都挂在它下面。 */
-    const val WEB_BASE = "https://www.dumate.cn"
+    /**
+     * 网页站点（当前官方域）：cookie 换 token、积分/签到等业务接口都挂在它下面。
+     *
+     * **2026-12 实测：搭子官网已从 www.dumate.cn 整体迁到 dumate.baidu.com**
+     * （`GET https://www.dumate.cn/app` 回 301 → `https://dumate.baidu.com/app`，
+     * 前端工程 qianfan-desktop-h5 的 `bceConsoleRequest` 就打同源
+     * `dumate.baidu.com/api/dumate/…`）。旧域上 `quota_overview` 已被 BFE 拆掉：
+     * 回 **HTTP 200 + Content-Length: 0**（就是「额度接口200但响应体为空 /
+     * 没有可识别字段」的根因），`loginBonus` 则被 BFE 拦成 403。
+     */
+    const val WEB_BASE = "https://dumate.baidu.com"
+
+    /** 旧域兜底：token/get、user/info 等鉴权接口旧域仍在（回 401 而不是空体）。 */
+    const val WEB_BASE_ALT = "https://www.dumate.cn"
 
     /** 云端模型网关：OpenAI 兼容的 `/gateway/apis/v1`。 */
     const val GATEWAY_HOST = "dumate-svc.baidu.com"
@@ -26,9 +38,14 @@ internal object DumateConstants {
     /** 账号信息（验证 cookie 是否有效、取昵称与 uid）。 */
     const val PATH_USER_INFO = "/api/dumate/user/info"
 
-    /** 积分总览。 */
+    /**
+     * 积分总览。参数与官方客户端（qianfan-desktop-h5 的 `ep()`）逐字对齐：
+     * `?timezone=<tz>&clientType=<platform>&ignoreLoginBonus=true`。
+     * `ignoreLoginBonus=true` 是官方固定带的：让读额度**不顺手触发**登录奖励弹窗，
+     * 少了它部分网关版本会拒答或回空体。
+     */
     const val PATH_QUOTA_OVERVIEW =
-        "/api/dumate/points/quota_overview?clientType=desktop&timezone=Asia%2FShanghai"
+        "/api/dumate/points/quota_overview?timezone=Asia%2FShanghai&clientType=desktop&ignoreLoginBonus=true"
 
     /** 每日签到。 */
     const val PATH_LOGIN_BONUS = "/api/dumate/points/loginBonus"

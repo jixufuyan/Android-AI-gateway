@@ -33,6 +33,12 @@ internal class DumateStreamResult(
  */
 data class DumateEndpoints(
     val webBase: String = DumateConstants.WEB_BASE,
+    /**
+     * 兜底域。自定义 [webBase]（单测指到本地假上游）时默认与主域相同 =
+     * 不外联兜底，保证测试不会意外打真上游；生产默认值仍是旧域。
+     */
+    val webBaseAlt: String =
+        if (webBase == DumateConstants.WEB_BASE) DumateConstants.WEB_BASE_ALT else webBase,
     val gatewayBase: String = "https://${DumateConstants.GATEWAY_HOST}${DumateConstants.GATEWAY_PREFIX}",
 )
 
@@ -44,15 +50,16 @@ data class DumateEndpoints(
  */
 internal class DumateHttp(private val endpoints: DumateEndpoints = DumateEndpoints()) {
 
-    /** 网页业务接口：带 cookie 的同源浏览器请求。 */
-    private fun webHeaders(cookie: String, json: Boolean): Map<String, String> = buildMap {
+    /** 网页业务接口：带 cookie 的同源浏览器请求。Referer/Origin 必须与目标域一致。 */
+    private fun webHeaders(cookie: String, json: Boolean, base: String): Map<String, String> = buildMap {
         put("Cookie", cookie)
         put("Accept", "application/json, text/plain, */*")
         put("Accept-Language", "zh-CN,zh;q=0.9")
         // 缺这个头会被上游当成非浏览器来源
         put(DumateConstants.CLIENT_TYPE_HEADER, DumateConstants.CLIENT_TYPE_WEB)
-        put("Referer", DumateConstants.WEB_BASE + "/app")
-        put("Origin", DumateConstants.WEB_BASE)
+        // 跨域会被当成 CSRF 直接拒：Referer/Origin 跟着实际打的域走
+        put("Referer", "$base/app")
+        put("Origin", base)
         put("User-Agent", DumateConstants.USER_AGENT)
         if (json) put("Content-Type", "application/json")
     }
@@ -66,7 +73,15 @@ internal class DumateHttp(private val endpoints: DumateEndpoints = DumateEndpoin
         put(DumateConstants.ACCOUNT_ID_HEADER, DumateConstants.ACCOUNT_ID_GLOBAL)
     }
 
-    /** 打一个网页业务接口。网络异常归一成 status=0，不抛给上层。 */
+    /**
+     * 打一个网页业务接口。
+     *
+     * **双域自动兜底**：先打新域 [DumateConstants.WEB_BASE]（官方现状），
+     * 遇到「网络失败 / 403（旧域 BFE 拦截的形态）/ 404 / 200 空体
+     * （旧域 quota_overview 被拆掉的形态）」再换旧域 [DumateConstants.WEB_BASE_ALT]
+     * 补一次。POST 也只在这些「请求根本没被业务处理」的形态下才重试，
+     * 不会把一次真签到打成两次。
+     */
     fun webJson(
         path: String,
         method: String,
@@ -86,11 +101,33 @@ internal class DumateHttp(private val endpoints: DumateEndpoints = DumateEndpoin
         body: String? = null,
         readTimeoutMs: Int = DumateConstants.WEB_READ_TIMEOUT_MS,
     ): Pair<DumateJsonResult, Int> {
+        val primary = webJsonOn(endpoints.webBase, path, method, cookie, body, readTimeoutMs)
+        if (!shouldFallback(primary)) return primary
+        if (endpoints.webBaseAlt.isEmpty() || endpoints.webBaseAlt == endpoints.webBase) return primary
+        // 旧域兜底（只在「请求没被业务处理」时补一发）；两边都没被处理就以兜底那边收口
+        return webJsonOn(endpoints.webBaseAlt, path, method, cookie, body, readTimeoutMs)
+    }
+
+    /** 是否值得换域重试：网络失败、403、404、或「200 但响应体为空」（旧域路由被拆的形态）。 */
+    private fun shouldFallback(res: Pair<DumateJsonResult, Int>): Boolean {
+        val (r, status) = res
+        return status == 0 || status == 403 || status == 404 || (r.isOk && r.body.isBlank())
+    }
+
+    /** 单域打一个网页业务接口。网络异常归一成 status=0，不抛给上层。 */
+    private fun webJsonOn(
+        base: String,
+        path: String,
+        method: String,
+        cookie: String,
+        body: String?,
+        readTimeoutMs: Int,
+    ): Pair<DumateJsonResult, Int> {
         val conn = try {
             HttpSupport.open(
-                url = endpoints.webBase + path,
+                url = base + path,
                 method = method,
-                headers = webHeaders(cookie, json = body != null),
+                headers = webHeaders(cookie, json = body != null, base = base),
                 body = body,
                 connectTimeoutMs = DumateConstants.CONNECT_TIMEOUT_MS,
                 readTimeoutMs = readTimeoutMs,

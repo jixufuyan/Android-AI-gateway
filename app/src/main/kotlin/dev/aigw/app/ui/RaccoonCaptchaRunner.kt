@@ -126,6 +126,7 @@ object RaccoonCaptchaRunner {
         private var btnCx = -1f
         private var btnCy = -1f
         private var tapCount = 0
+        private var swipeCount = 0
 
         @Volatile
         private var gotParam = false
@@ -356,9 +357,28 @@ object RaccoonCaptchaRunner {
                 }
                 "capType" -> {
                     captchaType = body.trim()
-                    // 服务端要求滑动等真人交互时，本机做不了，立刻明说而不是干等
-                    if (captchaType.isNotEmpty() && captchaType != "TRACELESS") {
+                    // TRACELESS 无感回调 / SLIDING 可用原生滑动代打，都不放弃；
+                    // 只有明确要「点选图形/短信」这类真人交互的类型才立刻收口。
+                    if (captchaType.isNotEmpty() &&
+                        captchaType != "TRACELESS" && captchaType != "SLIDING"
+                    ) {
                         finish(null, "服务端要求 $captchaType 验证（需人机交互）")
+                    } else if (captchaType == "SLIDING") {
+                        // 滑动验证：拿滑块位置，原生注入一次真实拖拽
+                        requestSlideRect()
+                    }
+                }
+                "slideRect" -> {
+                    runCatching {
+                        val p = body.split(",")
+                        if (p.size >= 5) {
+                            val x = p[0].trim().toFloat()
+                            val y = p[1].trim().toFloat()
+                            val w = p[2].trim().toFloat()
+                            val h = p[3].trim().toFloat()
+                            val trackW = p[4].trim().toFloat()
+                            startNativeSwipe(x, y, w, h, trackW)
+                        }
                     }
                 }
                 "sdkErr" -> finish(null, "验证码 SDK 脚本加载失败（o.alicdn.com 不可达？）")
@@ -366,8 +386,14 @@ object RaccoonCaptchaRunner {
                     finish(null, "验证码 SDK 初始化失败：$body")
                 "noCapDone" -> finish(
                     null,
-                    "18s 未拿到 captcha_param：capType=${captchaType.ifEmpty { "?" }} " +
-                        "阶段=[${stages.toString().trim()}] 触摸=$tapCount",
+                    "18s 未拿到 captcha_param：" +
+                        when (captchaType) {
+                            "SLIDING" -> "服务端下发滑动验证，无感通道未生效（设备指纹未被识别为官方端）"
+                            "TRACELESS" -> "服务端已给 TRACELESS，但 SDK 未回调（deviceToken 生成失败或到 captcha-open 不通）"
+                            "" -> "InitCaptcha 未发出（原生触摸未生效或挂载元素被判不可见）"
+                            else -> "验证类型 $captchaType 未回调 captchaVerifyCallback"
+                        } +
+                        " 阶段=[${stages.toString().trim()}] 触摸=$tapCount 滑动=$swipeCount",
                 )
                 // env / sdkReady / sdkLoad / sdkInit / retry / pokeErr / jserr 是中间态
             }
@@ -409,6 +435,74 @@ object RaccoonCaptchaRunner {
                 wv.dispatchTouchEvent(mk(MotionEvent.ACTION_DOWN, down))
                 wv.dispatchTouchEvent(mk(MotionEvent.ACTION_UP, down + 60))
             }
+        }
+
+        /** 让 JS 回报滑块/滑轨矩形（SLIDING 滑动验证用）。 */
+        private fun requestSlideRect() {
+            runCatching { web?.evaluateJavascript("window.__slideRect&&window.__slideRect()", null) }
+        }
+
+        /**
+         * 原生注入一次真实拖拽（滑动验证）。
+         *
+         * 与 [tap] 同理：只有经 View 系统分发的 MotionEvent 才是 `isTrusted=true`，
+         * JS 合成的鼠标/指针事件阿里云 SDK 直接忽略。滑动要的是**一段连续轨迹**：
+         * DOWN → 若干 MOVE（时间渐进 + 轻微纵向抖动，前快后慢）→ UP，约 0.7 秒。
+         * 服务端校验的是轨迹真实性，不是终点精度，所以目标点取滑轨右端留余量。
+         */
+        private fun startNativeSwipe(x: Float, y: Float, w: Float, h: Float, trackW: Float) {
+            if (finished || gotParam || swipeCount >= 3) return
+            swipeCount++
+            val wv = web ?: return
+            val density = context.resources.displayMetrics.density
+            val sx = (x + w / 2f) * density
+            val sy = (y + h / 2f) * density
+            val ex = (x + trackW - 6f) * density
+            val steps = 22
+            val downAt = SystemClock.uptimeMillis()
+            runCatching {
+                wv.dispatchTouchEvent(
+                    MotionEvent.obtain(downAt, downAt, MotionEvent.ACTION_DOWN, sx, sy, 0).apply {
+                        source = InputDevice.SOURCE_TOUCHSCREEN
+                    },
+                )
+            }
+            var i = 1
+            val moveTask = object : Runnable {
+                override fun run() {
+                    if (finished || gotParam || i > steps) {
+                        if (!finished && !gotParam) {
+                            val t = SystemClock.uptimeMillis()
+                            runCatching {
+                                wv.dispatchTouchEvent(
+                                    MotionEvent.obtain(
+                                        downAt, t, MotionEvent.ACTION_UP, ex, sy, 0,
+                                    ).apply {
+                                        source = InputDevice.SOURCE_TOUCHSCREEN
+                                    },
+                                )
+                            }
+                        }
+                        return
+                    }
+                    val frac = i.toFloat() / steps
+                    // 前快后慢 + 轻微纵向抖动，尽量像真人
+                    val eased = if (frac < 0.7f) frac * 1.25f else 0.875f + (frac - 0.7f) * 0.42f
+                    val cx = sx + (ex - sx) * eased.coerceIn(0f, 1f)
+                    val cy = sy + (if (i % 3 == 0) 1.5f * density else -1f * density)
+                    val t = SystemClock.uptimeMillis()
+                    runCatching {
+                        wv.dispatchTouchEvent(
+                            MotionEvent.obtain(downAt, t, MotionEvent.ACTION_MOVE, cx, cy, 0).apply {
+                                source = InputDevice.SOURCE_TOUCHSCREEN
+                            },
+                        )
+                    }
+                    i++
+                    ui.postDelayed(this, 24L + (i % 4) * 9L)
+                }
+            }
+            ui.postDelayed(moveTask, 40L)
         }
     }
 
@@ -494,7 +588,25 @@ object RaccoonCaptchaRunner {
         append("var b=document.getElementById('sendCodeButton');if(!b)return;")
         append("b.tabIndex=0;try{b.focus();}catch(e){}")
         append("try{b.click();}catch(e){}")
+        append("try{b.dispatchEvent(new MouseEvent('click',{bubbles:true,cancelable:true,view:window}));}catch(e){}")
+        append("try{b.dispatchEvent(new MouseEvent('mousedown',{bubbles:true,cancelable:true,view:window}));}catch(e){}")
+        append("try{b.dispatchEvent(new MouseEvent('mouseup',{bubbles:true,cancelable:true,view:window}));}catch(e){}")
+        append("try{b.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true}));}catch(e){}")
+        append("try{b.dispatchEvent(new PointerEvent('pointerup',{bubbles:true}));}catch(e){}")
         append("}catch(e){r2('pokeErr',0,String(e));}}")
+
+        // 滑动验证：把滑块/滑轨矩形回传原生，由原生注入真实拖拽
+        append("window.__slideRect=function(){try{")
+        append("var sel=['.nc_iconfont.btn_slide','[class*=btn_slide]','#nc_1_n1z',")
+        append("'[id*=nc_][class*=btn]','#aliyunCaptcha_wrapper [class*=drag]','[class*=slider]'];")
+        append("var el=null;for(var i=0;i<sel.length;i++){try{el=document.querySelector(sel[i]);if(el&&el.getBoundingClientRect().width>0)break;el=null;}catch(e){}}")
+        append("var tr=null;try{tr=document.querySelector('.nc_scale,[class*=track],[class*=scale]');}catch(e){}")
+        append("var tc=document.getElementById('captcha-element');")
+        append("var er=el?el.getBoundingClientRect():null;")
+        append("var rt=tr?tr.getBoundingClientRect():(tc?tc.getBoundingClientRect():null);")
+        append("if(!er){r2('slideRect',0,'none');return;}")
+        append("r2('slideRect',0,[er.left,er.top,er.width,er.height,(rt?rt.width:300)].join(','));")
+        append("}catch(e){r2('slideErr',0,String(e));}}")
 
         // 初始化 SDK：唯一目的就是拿到 captcha_param
         append("function init(mode,phase){try{")

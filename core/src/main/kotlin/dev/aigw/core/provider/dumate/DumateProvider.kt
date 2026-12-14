@@ -22,6 +22,7 @@ import dev.aigw.core.provider.StreamingChatCall
 import dev.aigw.core.provider.UpstreamError
 import dev.aigw.core.provider.isStreamingBody
 import dev.aigw.core.provider.requestedModelOf
+import dev.aigw.core.util.boolOrNull
 import dev.aigw.core.util.firstLong
 import dev.aigw.core.util.firstString
 import dev.aigw.core.util.objOrNull
@@ -286,7 +287,31 @@ class DumateProvider(
         // 上游字段会变，出问题时要能一眼看到「它到底回了什么」——日志里留原始响应（截断）
         hooks.onLog("搭子额度接口（HTTP $status）：${res.body.take(600)}")
         if (!res.isOk) {
-            return CreditInfo(balance = 0, known = false, detail = DumateErrors.messageOf(res.body).ifEmpty { "HTTP $status" })
+            val (kind, message) = DumateErrors.classify(res.status, res.body)
+            if (kind == ErrorKind.SESSION_DEAD) {
+                hooks.onAccountError(id, account.uid, UpstreamError(kind, message))
+            }
+            return CreditInfo(balance = 0, known = false, detail = message.ifEmpty { "HTTP $status" })
+        }
+        if (res.body.isBlank()) {
+            // 双域都回空体才是真的空：上游改字段名时这里会显示原文而不是干巴巴的 0
+            return CreditInfo(balance = 0, known = false, detail = "额度接口返回空体（HTTP $status）")
+        }
+        // 业务码优先：HTTP 200 + code!=0（如 10001 登录过期）不是「没额度」，是链路有问题
+        val root = runCatching { JsonParser.parseString(res.body).asJsonObject }.getOrNull()
+        val code = root?.get("code")?.takeIf { it.isJsonPrimitive }?.let {
+            runCatching { it.asLong }.getOrNull()
+        }
+        if (code != null && code != 0L && DumateConstants.CODE_SESSION_DEAD != code &&
+            DumateConstants.CODE_SESSION_DEAD_ALT != code
+        ) {
+            val message = DumateErrors.messageOf(res.body).ifEmpty { "业务码 $code" }
+            return CreditInfo(balance = 0, known = false, detail = message)
+        }
+        if (code == DumateConstants.CODE_SESSION_DEAD || code == DumateConstants.CODE_SESSION_DEAD_ALT) {
+            val (kind, message) = DumateErrors.classify(res.status, res.body)
+            hooks.onAccountError(id, account.uid, UpstreamError(kind, message))
+            return CreditInfo(balance = 0, known = false, detail = message)
         }
         // 积分是**带小数的字符串**（"28700.00"），直接 asLong 会抛异常被吞成 0，
         // 表现成「总 0 / 已用 0」但账号其实是好的。解析细节见 DumateCredits
@@ -302,24 +327,66 @@ class DumateProvider(
         else -> ProviderActionResult.unsupported(action)
     }
 
-    /** 每日签到（幂等：当天已签上游会如实回「已领取」）。 */
+    /**
+     * 每日签到（幂等：当天已签上游会如实回「已领取」）。
+     *
+     * 判读对齐官方客户端（qianfan-desktop-h5 的 `claim()` → `POST loginBonus`）：
+     * - HTTP 2xx + `code==0` → 成功；`result` 里的奖励字段是**带小数的字符串**，
+     *   用 [DumateCredits.number] 解析（`firstLong` 遇到 "500.00" 会解析失败变 0）；
+     * - **已领取不是失败**：上游用 `hasIssued:true` 或文案「已领取/已签到」表达，
+     *   手动批量签到重复点、或换机重签时最常见的就是它，报失败纯属误导；
+     * - 业务码非 0 且不是「已领取」→ 如实报业务码与消息。
+     */
     private fun checkin(account: ProviderAccount): ProviderActionResult {
         val parsed = parseOrNull(account) ?: return ProviderActionResult.failure("账号凭证无法解析")
         val res = http.webJson(DumateConstants.PATH_LOGIN_BONUS, "POST", parsed.cookie, body = "{}")
         // 签到返回里才有「今天给了多少分」，出问题时要能看到原始响应
         hooks.onLog("搭子签到接口（HTTP ${res.status}）：${res.body.take(600)}")
         if (!res.isOk) {
+            if (isAlreadyIssued(res.body)) return ProviderActionResult.success("今天已签到")
             val (kind, message) = DumateErrors.classify(res.status, res.body)
             if (kind == ErrorKind.SESSION_DEAD) {
                 hooks.onAccountError(id, account.uid, UpstreamError(kind, message))
             }
             return ProviderActionResult.failure(message)
         }
+        val root = runCatching { JsonParser.parseString(res.body).asJsonObject }.getOrNull()
+        val code = root?.get("code")?.takeIf { it.isJsonPrimitive }?.let {
+            runCatching { it.asLong }.getOrNull()
+        }
+        if (code != null && code != 0L) {
+            if (isAlreadyIssued(res.body)) return ProviderActionResult.success("今天已签到")
+            if (code == DumateConstants.CODE_SESSION_DEAD || code == DumateConstants.CODE_SESSION_DEAD_ALT) {
+                val (kind, message) = DumateErrors.classify(res.status, res.body)
+                hooks.onAccountError(id, account.uid, UpstreamError(kind, message))
+                return ProviderActionResult.failure(message)
+            }
+            return ProviderActionResult.failure(
+                DumateErrors.messageOf(res.body).ifEmpty { "签到未成功（业务码 $code）" },
+            )
+        }
+        if (isAlreadyIssued(res.body)) return ProviderActionResult.success("今天已签到")
         val payload = unwrap(res.body)
-        val points = payload?.firstLong("points", "rewardPoints", "gainPoints", "totalPoints", "todayPoints") ?: 0L
+        val points = payload?.let {
+            DumateCredits.number(it, "points", "rewardPoints", "gainPoints", "todayPoints")
+        } ?: java.math.BigDecimal.ZERO
         return ProviderActionResult.success(
-            if (points > 0) "签到成功，获得 $points 积分" else "签到请求已完成",
+            if (points > java.math.BigDecimal.ZERO) "签到成功，获得 ${DumateCredits.format(points)} 积分"
+            else "签到请求已完成",
         )
+    }
+
+    /** 「今天已经发过了」的两种上游表达：结果位 `hasIssued` / 文案。 */
+    private fun isAlreadyIssued(body: String): Boolean {
+        val text = body.lowercase()
+        if (text.contains("已领取") || text.contains("已签到") || text.contains("已发放") ||
+            text.contains("already") || text.contains("重复")
+        ) {
+            return true
+        }
+        val root = runCatching { JsonParser.parseString(body).asJsonObject }.getOrNull() ?: return false
+        val payload = root.objOrNull("result") ?: root.objOrNull("data") ?: root
+        return payload.boolOrNull("hasIssued") == true || payload.boolOrNull("alreadyIssued") == true
     }
 
     // ------------------------------------------------------------------ 内部

@@ -463,100 +463,179 @@ class RaccoonProvider(
     private fun checkin(account: ProviderAccount): ProviderActionResult {
         val credential = parse(account) ?: return ProviderActionResult.failure("凭证无法解析")
         return try {
-            // ① 官方两步 daily-claim 优先（prepare → claim），这才是真实签到接口。
-            val claimed = dailyClaim(credential, account)
-            if (claimed != null) return claimed
-            // ② 走不通（400 = 缺 captcha_param）时退回 setting_info 快路径，尽力而为。
-            return settingInfoCheckin(credential)
+            // 官方两步 daily-claim（prepare → claim，必要时 WebView 无痕验证），
+            // 走不通时它内部按严格程度退回 setting_info 老路径（Buddy2api 实测可用）。
+            return dailyClaim(credential, account)
         } catch (e: Exception) {
             ProviderActionResult.failure(e.message ?: "签到失败")
         }
     }
 
     /**
-     * 官方两步签到：`daily-claim/prepare` → `daily-claim`。
+     * 官方两步签到：`daily-claim/prepare` → `daily-claim`。全程对上游的回应分诊，
+     * 不通的时候按「多严格」退回 setting_info 老路径（见 [settingInfoCheckin]）。
      *
-     * <p>返回 null 表示「这条路走不通，交给调用方换别的」；返回非 null 就是最终结论。</p>
+     * <p><b>分诊必须看业务码，不能只看 HTTP 状态码。</b>服务端把「缺验证码/
+     * 验证码无效/claim_token 过期」用 **HTTP 200 + code** 表达
+     * （对照官方前端的错误码映射：1000201 验证码无效、1000202 验证码不可用、
+     * 1000203/1000207 token 过期、1000204 今日已领、1000206 验证失败），
+     * 旧实现只在 HTTP 400/403 时才转 WebView —— 于是裸提交拿到 200+业务码
+     * 就直接判「签到返回异常」，**根本走不到验证码分支**，这就是签到失败的根因。</p>
      *
-     * <p>{@code captcha_param} 是阿里云 TRACELESS 的产物，纯 HTTP 算不出来。
-     * 先试不带它提交，HTTP 400 说明确实需要验证码 —— 这时通过
-     * [ProviderHooks.webCheckin] 让 app 层起一个悬浮 WebView 去拿。</p>
+     * <p>流程与本地网关实测可用版（RaccoonCheckinActivity.submitClaim）对齐：
+     * 裸提交探路 → 需要验证码时 WebView 拿 `captcha_param` → **重新 prepare**
+     * （claim_token 是一次性的）→ 带 `captcha_param` 提交；可恢复错误补一轮。</p>
      */
-    private fun dailyClaim(credential: Credential, account: ProviderAccount): ProviderActionResult? {
+    private fun dailyClaim(credential: Credential, account: ProviderAccount): ProviderActionResult {
+        // ① 纯 HTTP 探路：prepare → claim（不带 captcha_param）
+        val bare = claimRound(credential, account, captchaParam = null, laxNeedCaptcha = true)
+        bare.result?.let { return it }
+        if (!bare.needCaptcha) {
+            // prepare 层面就走不通（404/非 JSON/没 claim_token）：daily-claim 这条路
+            // 整体不可用，宽松退回老路径（老路径本来就会判「查没查到新入账」）
+            return settingInfoCheckin(credential, requireEvidence = false)
+        }
+
+        // ② WebView 跑阿里云无痕验证拿 captcha_param
+        var param = solveCaptcha(credential, account)
+        if (param == null) {
+            // 验证码没跑出来：老路径只在**有证据**（积分涨了/触发了发放）时才算成功，
+            // 否则如实报「需要人机验证」，不能拿「未查到新入账」糊弄成成功
+            return settingInfoCheckin(credential, requireEvidence = true)
+        }
+        var round = claimRound(credential, account, captchaParam = param, laxNeedCaptcha = false)
+        // ③ 可恢复错误补一轮：验证码无效/失败（1000201/1000206/1000202）或
+        //    claim_token 过期（1000203/1000207）。claimRound 每轮都重新 prepare。
+        if (round.needCaptcha) {
+            val retry = solveCaptcha(credential, account)
+            if (retry != null) {
+                round = claimRound(credential, account, captchaParam = retry, laxNeedCaptcha = false)
+            }
+        }
+        round.result?.let { return it }
+        return settingInfoCheckin(credential, requireEvidence = true)
+    }
+
+    /** 一轮「prepare → claim」的结局：[result] 非空即最终结论；[needCaptcha] 表示该走/重走验证码。 */
+    private data class ClaimRound(val result: ProviderActionResult?, val needCaptcha: Boolean)
+
+    /** WebView 无痕验证：拿 `captcha_param`；拿不到返回 null。 */
+    private fun solveCaptcha(credential: Credential, account: ProviderAccount): String? =
+        hooks.webCheckin.solveCaptcha(
+            providerId = ID,
+            rootUrl = host,
+            token = credential.accessToken,
+            deviceId = stableDeviceId(account),
+        )
+
+    /**
+     * 跑一轮 prepare → claim。**每轮都重新 prepare**：claim_token 是一次性的。
+     *
+     * @param laxNeedCaptcha 裸提交轮为 true：任何非「已领」的业务失败都当成
+     *   「可能是缺验证码」，转 WebView 再试（官方客户端从不裸提交，服务端对
+     *   缺验证码的回应形态不固定）；验证码轮为 false：只有明确的可恢复错误码才重试。
+     */
+    private fun claimRound(
+        credential: Credential,
+        account: ProviderAccount,
+        captchaParam: String?,
+        laxNeedCaptcha: Boolean,
+    ): ClaimRound {
+        val headers = appHeaders(credential, account)
         val prepareBody = httpPostJson(
-            "$host$PATH_DAILY_CLAIM_PREPARE", "{}", appHeaders(credential, account),
+            "$host$PATH_DAILY_CLAIM_PREPARE", "{}", headers,
         ).second
         val prepare = runCatching { JsonParser.parseString(prepareBody).asJsonObject }.getOrNull()
-            ?: return null
-        val claimToken = prepare.objOrNull("data")?.stringOrNull("claim_token").orEmpty()
-        if (claimToken.isEmpty()) return null
-
-        // 第一次提交：不带 captcha_param
-        var body = JsonObject().apply { addProperty("claim_token", claimToken) }
-        val (status1, text1) = httpPostJson(
-            "$host$PATH_DAILY_CLAIM", body.toString(), appHeaders(credential, account),
-        )
-        // 409 也要交给 interpretClaim：服务端「今日已领」用 409 +
-        // POINTS_DAILY_CLAIM_ALREADY_CLAIMED(1000204) 表达，不是错误。
-        if (status1 in 200..299 || status1 == 409) return interpretClaim(text1)
-
-        // 400/403 基本就是缺 captcha_param —— 去 WebView 拿
-        if (status1 == 400 || status1 == 403) {
-            val param = hooks.webCheckin.solveCaptcha(
-                providerId = ID,
-                rootUrl = host,
-                token = credential.accessToken,
-                deviceId = account.uid,
-            )
-            if (param.isNullOrEmpty()) {
-                return ProviderActionResult.failure(
-                    "签到需要人机验证（captcha_param），WebView 未能完成验证（HTTP $status1）",
-                )
+            ?: return ClaimRound(null, false) // prepare 不可用 → 交给老路径（宽松）
+        val pcode = prepare.get("code")?.takeIf { it.isJsonPrimitive }
+            ?.let { runCatching { it.asLong }.getOrNull() }
+        if (pcode != null && pcode != 0L) {
+            if (isAlreadyClaimed(prepare.toString())) {
+                return ClaimRound(ProviderActionResult.success("今日已领取"), false)
             }
-            body = JsonObject().apply {
-                addProperty("claim_token", claimToken)
-                addProperty("captcha_param", param)
-            }
-            val (status2, text2) = httpPostJson(
-                "$host$PATH_DAILY_CLAIM", body.toString(), appHeaders(credential, account),
-            )
-            // 同上：409 already_claimed 是「今天已经领过」，属于成功
-            if (status2 in 200..299 || status2 == 409) return interpretClaim(text2)
-            return ProviderActionResult.failure("daily-claim 提交失败（HTTP $status2）：${text2.take(160)}")
+            return ClaimRound(null, false) // prepare 不可用 → 交给老路径（宽松）
         }
-        return null
+        val claimToken = prepare.objOrNull("data")?.stringOrNull("claim_token").orEmpty()
+        if (claimToken.isEmpty()) {
+            return ClaimRound(null, false) // prepare 不可用 → 交给老路径（宽松）
+        }
+        val body = JsonObject().apply {
+            addProperty("claim_token", claimToken)
+            if (!captchaParam.isNullOrEmpty()) addProperty("captcha_param", captchaParam)
+        }
+        val (status, text) = httpPostJson("$host$PATH_DAILY_CLAIM", body.toString(), headers)
+        return interpretClaim(status, text, laxNeedCaptcha)
     }
 
     /**
-     * 解析 daily-claim 的响应。
+     * 解析 daily-claim 的响应，按官方错误码表分诊。
      *
-     * <p>「今天已经领过」在服务端有三种表达形态，都要当成成功：</p>
+     * <p>「今天已经领过」在服务端有多种表达形态，都要当成**成功**（幂等）：</p>
      * <ul>
-     *   <li>HTTP 200 + {@code status=claimed} + {@code granted_points=0}</li>
-     *   <li>HTTP 200 + {@code status=already_claimed}</li>
-     *   <li><b>HTTP 409</b> + {@code biz_code=POINTS_DAILY_CLAIM_ALREADY_CLAIMED}
-     *       + {@code code=1000204} —— 这一条之前被当成失败，
+     *   <li>HTTP 200 + {@code code=0} + {@code status=claimed} + {@code granted_points=0}</li>
+     *   <li>HTTP 200 + {@code status=already_claimed} / {@code claimed_today}</li>
+     *   <li>HTTP 409 或任意状态 + {@code code=1000204}
+     *       （POINTS_DAILY_CLAIM_ALREADY_CLAIMED）—— 这一条之前被当成失败，
      *       实测截图：{@code daily-claim 提交失败（HTTP 409）} 但实际已经签到了。</li>
      * </ul>
      */
-    private fun interpretClaim(text: String): ProviderActionResult {
+    private fun interpretClaim(status: Int, text: String, laxNeedCaptcha: Boolean): ClaimRound {
+        if (isAlreadyClaimed(text)) return ClaimRound(ProviderActionResult.success("今日已领取"), false)
         val json = runCatching { JsonParser.parseString(text).asJsonObject }.getOrNull()
-        val code = json?.get("code")?.takeIf { it.isJsonPrimitive }?.asLong ?: -1L
+        val code = json?.get("code")?.takeIf { it.isJsonPrimitive }
+            ?.let { runCatching { it.asLong }.getOrNull() } ?: -1L
         val data = json?.objOrNull("data")
         val st = data?.stringOrNull("status").orEmpty()
-        val granted = data?.get("granted_points")?.takeIf { it.isJsonPrimitive }?.asLong ?: 0L
+        val granted = data?.get("granted_points")?.takeIf { it.isJsonPrimitive }
+            ?.let { runCatching { it.asDouble }.getOrNull() } ?: 0.0
+        val avail = data?.get("available_points")?.takeIf { it.isJsonPrimitive }
+            ?.let { runCatching { it.asDouble }.getOrNull() } ?: -1.0
         return when {
-            code == 0L && granted > 0 -> ProviderActionResult.success("签到成功，+$granted 积分")
-            code == 0L && (st == "claimed" || st == "already_claimed" || st == "claimed_today") ->
-                ProviderActionResult.success("今日已领取")
-            text.contains("already_claimed") || text.contains("1000204") ->
-                ProviderActionResult.success("今日已领取")
-            else -> ProviderActionResult.failure("签到返回异常：${text.take(160)}")
+            code == 0L && granted > 0 -> ClaimRound(
+                ProviderActionResult.success(
+                    "签到成功，+${formatCredit(granted)} 积分" +
+                        if (avail >= 0) "，当前 ${formatCredit(avail)}" else "",
+                ),
+                false,
+            )
+            code == 0L && st == "claimed" -> ClaimRound(ProviderActionResult.success("今日已领取"), false)
+            // 409 是服务端明确的「冲突」（重复领取且不带 already 语义）：终态失败，
+            // 不值得再跑一轮验证码
+            status == 409 -> ClaimRound(
+                ProviderActionResult.failure("签到返回异常（HTTP 409）：${text.take(160)}"),
+                false,
+            )
+            // 可恢复错误码 → 换一轮验证码/新 claim_token 再试
+            code in CODES_NEED_CAPTCHA -> ClaimRound(null, true)
+            // 裸提交轮：其它业务失败也可能是「缺验证码」，转 WebView 再试一次
+            laxNeedCaptcha -> ClaimRound(null, true)
+            else -> ClaimRound(
+                ProviderActionResult.failure("签到返回异常（HTTP $status）：${text.take(160)}"),
+                false,
+            )
         }
     }
 
-    /** `/work/home` 触发每日发放这条老路径，尽力而为。 */
-    private fun settingInfoCheckin(credential: Credential): ProviderActionResult {
+    /** 「今日已领」的各种表达形态。 */
+    private fun isAlreadyClaimed(text: String): Boolean {
+        if (text.contains("already_claimed") || text.contains("1000204") ||
+            text.contains("claimed_today")
+        ) {
+            return true
+        }
+        val json = runCatching { JsonParser.parseString(text).asJsonObject }.getOrNull() ?: return false
+        val st = json.objOrNull("data")?.stringOrNull("status").orEmpty()
+        return st == "already_claimed" || st == "claimed_today"
+    }
+
+    /**
+     * `/work/home` 触发每日发放这条老路径（Buddy2api 实测可用）。
+     *
+     * @param requireEvidence 从「验证码跑不出来」退进来时为 true：
+     *   只有**有证据**（流水涨了 / 明确触发了发放 / 今日已有入账）才算成功，
+     *   否则如实报「需要人机验证」——不能把「查不到新入账」糊弄成成功。
+     */
+    private fun settingInfoCheckin(credential: Credential, requireEvidence: Boolean = false): ProviderActionResult {
         return try {
             val before = todayGrantedPoints(credential)
             val (status, text) = getJson("$host$PATH_SETTING_INFO", jsonHeaders(credential) + desktopHeaders())
@@ -576,6 +655,9 @@ class RaccoonProvider(
                 after > before -> ProviderActionResult.success("签到成功，+${after - before} 积分")
                 after > 0 -> ProviderActionResult.success("今日已领取（今日共 +$after 积分）")
                 triggered -> ProviderActionResult.success("已触发每日发放")
+                requireEvidence -> ProviderActionResult.failure(
+                    "签到需要人机验证（WebView 未完成验证），每日发放也未查到新入账",
+                )
                 else -> ProviderActionResult.success("今日积分由服务端自动发放，目前未查到新入账")
             }
         } catch (e: Exception) {
@@ -755,13 +837,17 @@ class RaccoonProvider(
     private fun appHeaders(credential: Credential, account: ProviderAccount): Map<String, String> = buildMap {
         put("Authorization", "Bearer ${credential.accessToken}")
         put("Content-Type", "application/json")
-        put("Accept", "application/json, text/plain, */*")
+        put("Accept", "*/*")
         put("X-Client-Platform", APP_PLATFORM)
         put("X-Client-Version", APP_VERSION)
         put("X-Requested-With", "com.xiaohuanxiong.office")
         put("X-Raccoon-Language", "zh")
+        // 官方 App 内 WebView 的来源（抓包逐字对齐）：claim/prepare 校验来源，
+        // 少了这组头会被风控判非官方端（验证码必弹/领奖被拒）
+        put("Origin", "https://localhost")
+        put("Referer", "https://localhost/")
         // 与纯 HTTP 路径共用一个稳定设备 ID，保证两次请求指纹一致
-        put("X-Client-Device-ID", account.uid)
+        put("X-Client-Device-ID", stableDeviceId(account))
         put("User-Agent", CLIENT_UA)
     }
 
@@ -905,6 +991,38 @@ class RaccoonProvider(
          */
         const val PATH_DAILY_CLAIM_PREPARE = "/api/web/points/v2/daily-claim/prepare"
         const val PATH_DAILY_CLAIM = "/api/web/points/v2/daily-claim"
+
+        /**
+         * daily-claim 可恢复的业务错误码（对照官方前端 `account.dailyClaim` 的映射表）：
+         * 1000201 验证码无效、1000202 验证码不可用、1000203/1000207 claim_token 过期、
+         * 1000206 验证失败。命中就该换一轮「新验证码 + 新 claim_token」重试，
+         * **不是**终态失败。1000204（今日已领）单独判成成功。
+         */
+        private val CODES_NEED_CAPTCHA = setOf(1000201L, 1000202L, 1000203L, 1000206L, 1000207L)
+
+        /** 积分展示：整数不带小数点，有小数保留两位（不夸大）。 */
+        private fun formatCredit(value: Double): String =
+            if (value == Math.floor(value) && !value.isInfinite()) value.toLong().toString()
+            else "%.2f".format(value).trimEnd('0').trimEnd('.')
+
+        /**
+         * 稳定设备号：16 位十六进制，与抓包里的 `5eb3fdd0e81d8db3` 同形。
+         *
+         * 与本地网关实测可用版（GenericProtocolClient.raccoonStableDeviceId）同算法：
+         * `sha256("raccoon-devid:" + 账号标识)` 取前 8 字节。**不能直接发 uid**——
+         * 上游的设备指纹是 16 位 hex，格式不对会被风控判可疑设备
+         * （验证码必弹、领奖被拒都是它的表现）。同一账号恒定派生，
+         * 保证 HTTP 签到与 WebView 验证码两处指纹一致。
+         */
+        fun stableDeviceId(account: ProviderAccount): String = try {
+            // uid 为空的账号（早期导入）退回凭证摘要做种子：同样恒定，且只出哈希不出原文
+            val seed = account.uid.ifEmpty { account.secret }
+            val sum = java.security.MessageDigest.getInstance("SHA-256")
+                .digest("raccoon-devid:$seed".toByteArray(Charsets.UTF_8))
+            sum.take(8).joinToString("") { "%02x".format(it) }
+        } catch (e: Exception) {
+            ""
+        }
 
         /**
          * 官方 App 的请求头。服务端按这套组合判定「调用方是官方 App」，

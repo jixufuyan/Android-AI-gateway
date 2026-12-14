@@ -102,7 +102,11 @@ class RaccoonCheckinDailyClaimTest {
             assertEquals("1.1.3", h["x-client-version"]?.firstOrNull(), h.toString())
             // 这个头不在 CORS 白名单里，只能由原生侧发
             assertEquals("com.xiaohuanxiong.office", h["x-requested-with"]?.firstOrNull(), h.toString())
-            assertEquals("u1", h["x-client-device-id"]?.firstOrNull(), "设备 ID 要与账号稳定绑定：$h")
+            // 设备 ID 不发裸 uid：上游的设备指纹是 16 位 hex（抓包 5eb3fdd0e81d8db3 同形），
+            // 由账号稳定派生，HTTP 签到与 WebView 验证码两处必须同值
+            val deviceId = h["x-client-device-id"]?.firstOrNull()
+            assertEquals(RaccoonProvider.stableDeviceId(account()), deviceId, "设备 ID 要与账号稳定绑定：$h")
+            assertTrue(deviceId.orEmpty().matches(Regex("[0-9a-f]{16}")), "设备 ID 应为 16 位 hex：$deviceId")
         } finally {
             server.stop(0)
         }
@@ -248,6 +252,104 @@ class RaccoonCheckinDailyClaimTest {
             val base = "http://127.0.0.1:${server.address.port}"
             val result = RaccoonProvider(host = base).performAction(account(), ACTION_CHECKIN, JsonObject())
             assertFalse(result.ok, "409 但不是已领，不能假装成功：${result.message}")
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    // ------------------------------------------------------------------ 业务码驱动的验证码分支（2026-12 回归）
+
+    @Test
+    fun `claim 用业务码要验证码时转 WebView 而不是判失败`() {
+        // 服务端把「缺验证码」表达成 HTTP 200 + code=1000201（官方前端错误码表），
+        // 旧实现只看 HTTP 状态码，直接判「签到返回异常」——根本走不到 WebView。
+        val server = startServer()
+        val claims = AtomicInteger()
+        val secondBody = AtomicReference("")
+        server.json(PREPARE_PATH, """{"code":0,"data":{"claim_token":"tok1"}}""")
+        server.createContext(CLAIM_PATH) { ex ->
+            val n = claims.incrementAndGet()
+            val req = ex.requestBody.readBytes().toString(Charsets.UTF_8)
+            val body = if (n == 1) {
+                """{"code":1000201,"message":"captcha invalid"}"""
+            } else {
+                secondBody.set(req)
+                """{"code":0,"data":{"status":"claimed","granted_points":50}}"""
+            }
+            val bytes = body.toByteArray(Charsets.UTF_8)
+            ex.responseHeaders.add("Content-Type", "application/json")
+            ex.sendResponseHeaders(200, bytes.size.toLong())
+            ex.responseBody.use { it.write(bytes) }
+        }
+        try {
+            val base = "http://127.0.0.1:${server.address.port}"
+            val hooks = ProviderHooks(webCheckin = WebCheckinBridge { _, _, _, _ -> "cap-1" })
+            val result = RaccoonProvider(host = base, hooks = hooks)
+                .performAction(account(), ACTION_CHECKIN, JsonObject())
+            assertTrue(result.ok, result.message)
+            assertTrue(secondBody.get().contains("captcha_param"), secondBody.get())
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun `1000204 今日已领是幂等成功`() {
+        val server = startServer()
+        server.json(PREPARE_PATH, """{"code":0,"data":{"claim_token":"tok1"}}""")
+        server.json(CLAIM_PATH, """{"code":1000204,"message":"already claimed today"}""")
+        try {
+            val base = "http://127.0.0.1:${server.address.port}"
+            val result = RaccoonProvider(host = base).performAction(account(), ACTION_CHECKIN, JsonObject())
+            assertTrue(result.ok, "1000204 是「今日已领」不是失败：${result.message}")
+            assertTrue(result.message.contains("已领"), result.message)
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun `claim_token 过期换新 token 重跑验证码再提交`() {
+        // 1000203 = claim_token 过期（官方映射 clearToken）：要重新 prepare + 重新验证，
+        // 复用旧 token 只会连环失败
+        val server = startServer()
+        val prepares = AtomicInteger()
+        val claims = AtomicInteger()
+        val lastBody = AtomicReference("")
+        server.createContext(PREPARE_PATH) { ex ->
+            val n = prepares.incrementAndGet()
+            val body = """{"code":0,"data":{"claim_token":"tok$n"}}"""
+            val bytes = body.toByteArray(Charsets.UTF_8)
+            ex.responseHeaders.add("Content-Type", "application/json")
+            ex.sendResponseHeaders(200, bytes.size.toLong())
+            ex.responseBody.use { it.write(bytes) }
+        }
+        server.createContext(CLAIM_PATH) { ex ->
+            val n = claims.incrementAndGet()
+            lastBody.set(ex.requestBody.readBytes().toString(Charsets.UTF_8))
+            val body = if (n < 3) {
+                """{"code":1000203,"message":"claim token expired"}"""
+            } else {
+                """{"code":0,"data":{"status":"claimed","granted_points":66}}"""
+            }
+            val bytes = body.toByteArray(Charsets.UTF_8)
+            ex.responseHeaders.add("Content-Type", "application/json")
+            ex.sendResponseHeaders(200, bytes.size.toLong())
+            ex.responseBody.use { it.write(bytes) }
+        }
+        try {
+            val base = "http://127.0.0.1:${server.address.port}"
+            val solves = AtomicInteger()
+            val hooks = ProviderHooks(
+                webCheckin = WebCheckinBridge { _, _, _, _ -> "cap-${solves.incrementAndGet()}" },
+            )
+            val result = RaccoonProvider(host = base, hooks = hooks)
+                .performAction(account(), ACTION_CHECKIN, JsonObject())
+            assertTrue(result.ok, result.message)
+            assertTrue(result.message.contains("66"), result.message)
+            // 最后一发必须是「新 claim_token + 新验证码」
+            assertTrue(lastBody.get().contains("tok3"), lastBody.get())
+            assertTrue(lastBody.get().contains("captcha_param"), lastBody.get())
         } finally {
             server.stop(0)
         }
