@@ -7,6 +7,7 @@ import dev.aigw.core.provider.chatgpt.ChatGPTProvider
 import dev.aigw.core.provider.chatglm.ChatglmProvider
 import dev.aigw.core.provider.codebuddy.CodeBuddyProvider
 import dev.aigw.core.provider.dumate.DumateProvider
+import dev.aigw.core.provider.bohr.BohrProvider
 import dev.aigw.core.provider.loomy.LoomyProvider
 import dev.aigw.core.provider.raccoon.RaccoonProvider
 import dev.aigw.core.provider.trae.TraeConstants
@@ -91,6 +92,15 @@ internal fun registerBuiltinProviders(engine: GatewayEngine) {
     // 智谱 AutoGLM：短信登录 → JWT 凭证 → OpenAI 兼容对话（X-Authorization + system 闸门）。
     registry.register(
         AutoglmProvider(
+            hooks = engine.hooks,
+            nowMillis = { engine.now() },
+        ),
+    )
+
+    // 玻尔·科学空间：网页登录 brmToken → 门户自动取/建 cpa_ Key →
+    // OpenAI 兼容网关；光子=额度；每日任务签到 + 任务中心。
+    registry.register(
+        BohrProvider(
             hooks = engine.hooks,
             nowMillis = { engine.now() },
         ),

@@ -34,6 +34,7 @@ object KeepAlivePrefs {
     private const val KEY_LIVE_NOTIFICATION = "keepalive/live_notification"
     private const val KEY_START_ON_BOOT = "keepalive/start_on_boot"
     private const val KEY_WANT_RUNNING = "keepalive/want_running"
+    private const val KEY_AUTO_CHECKIN = "checkin/auto_enabled"
 
     fun overlayEnabled(store: dev.aigw.core.store.KeyValueStore): Boolean =
         store.read(KEY_OVERLAY) == "1"
@@ -67,6 +68,20 @@ object KeepAlivePrefs {
 
     fun setStartOnBoot(store: dev.aigw.core.store.KeyValueStore, enabled: Boolean) {
         store.write(KEY_START_ON_BOOT, if (enabled) "1" else "0")
+    }
+
+    /**
+     * 「自动签到」开关：默认**开启**。
+     *
+     * 用户要求：设置里要有开关，开启后每天第一次打开 App 自动执行批量签到。
+     * 与 liveNotification 同款语义（键缺失视为开启）；只有显式写过 "0" 才是关闭。
+     * 由 GatewayService 的 maybeRunAutoCheckin 读它决定要不要跑。
+     */
+    fun autoCheckinEnabled(store: dev.aigw.core.store.KeyValueStore): Boolean =
+        store.read(KEY_AUTO_CHECKIN) != "0"
+
+    fun setAutoCheckinEnabled(store: dev.aigw.core.store.KeyValueStore, enabled: Boolean) {
+        store.write(KEY_AUTO_CHECKIN, if (enabled) "1" else "0")
     }
 
     /**

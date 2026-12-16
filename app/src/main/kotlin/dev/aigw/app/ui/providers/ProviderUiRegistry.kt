@@ -3,6 +3,7 @@ package dev.aigw.app.ui.providers
 import java.util.concurrent.ConcurrentHashMap
 import dev.aigw.app.ui.providers.antigravity.AntigravityUi
 import dev.aigw.app.ui.providers.autoglm.AutoglmUi
+import dev.aigw.app.ui.providers.bohr.BohrUi
 import dev.aigw.app.ui.providers.chatgpt.ChatGPTUi
 import dev.aigw.app.ui.providers.chatglm.ChatglmUi
 import dev.aigw.app.ui.providers.codebuddy.CodeBuddyUi
@@ -30,6 +31,7 @@ object ProviderUiRegistry {
         DumateUi,
         AutoglmUi,
         ChatglmUi,
+        BohrUi,
     ).associateBy { it.id }
 
     private val customCache = ConcurrentHashMap<String, ProviderUi>()

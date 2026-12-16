@@ -169,6 +169,12 @@ fun MeScreen(state: AppUiState, viewModel: AppViewModel, open: (SubPage) -> Unit
                 checked = state.liveNotification,
                 onCheckedChange = { viewModel.setLiveNotification(it) },
             )
+            EditorialSwitchRow(
+                title = "自动签到 · AUTO CHECKIN",
+                subtitle = "每天第一次打开 App 自动执行批量签到（已签到的账号秒跳过）",
+                checked = state.autoCheckin,
+                onCheckedChange = { viewModel.setAutoCheckin(it) },
+            )
             EditorialRow(
                 "账号导入导出 · ACCOUNTS BACKUP",
                 "按供应商与账号备份、迁移凭证",

@@ -224,6 +224,11 @@ class GatewayService : Service() {
      */
     private fun maybeRunAutoCheckin() {
         runCatching {
+            // 设置里的「自动签到」开关：关着就不跑（用户要求可控）
+            if (!dev.aigw.app.data.KeepAlivePrefs.autoCheckinEnabled(
+                    applicationContext.gatewayEngine.store())) {
+                return
+            }
             val auto = applicationContext.gatewayEngine.autoCheckin
             if (!auto.shouldRun()) return
             Thread({

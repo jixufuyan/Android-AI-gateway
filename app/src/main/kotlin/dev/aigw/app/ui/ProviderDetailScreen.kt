@@ -69,6 +69,15 @@ fun ProviderDetailScreen(
             viewModel.completeCookieLogin("chatglm", payload)
         }
     }
+    // 玻尔：独立 Activity（Compose AndroidView 里 WebView 白屏，Activity 模式与智谱清言同款）
+    val bohrLoginLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        val payload = result.data?.getStringExtra(BohrLoginActivity.EXTRA_PAYLOAD).orEmpty()
+        if (payload.isNotEmpty()) {
+            viewModel.completeCookieLogin("bohr", payload)
+        }
+    }
     // 小浣熊：内置 WebView 登录页，返回的回调链接走与粘贴导入同一条换取链路
     val raccoonLoginLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
@@ -111,6 +120,14 @@ fun ProviderDetailScreen(
                     // 对不上设备指纹的凭证，表现为「登录成功却换不到 token」
                     DumateLoginWebView.clearJar()
                     activeLogin.value = id
+                } else if (id == "bohr") {
+                    // 玻尔：独立 Activity（同智谱清言——Compose AndroidView 里 WebView 白屏）
+                    val intent = Intent(context, BohrLoginActivity::class.java)
+                    intent.putExtra(
+                        BohrLoginActivity.EXTRA_EXISTING_UIDS,
+                        accounts.joinToString(",") { it.uid },
+                    )
+                    bohrLoginLauncher.launch(intent)
                 } else {
                     viewModel.notice("该供应商不支持网页登录")
                 }

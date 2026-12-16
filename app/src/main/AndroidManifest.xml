@@ -47,6 +47,13 @@
             android:exported="false"
             android:configChanges="orientation|screenSize|keyboardHidden" />
 
+        <!-- 玻尔网页登录：独立 Activity——与智谱清言同款（Compose AndroidView 里
+             WebView 渲染白屏，Activity 模式已验证可用） -->
+        <activity
+            android:name=".ui.BohrLoginActivity"
+            android:exported="false"
+            android:configChanges="orientation|screenSize|keyboardHidden" />
+
         <!-- 小浣熊网页登录：独立 Activity——系统浏览器接不住 127.0.0.1 回环回调，
              内置 WebView 在跳转前拦截回调链接再换凭证（对齐智谱清言登录页模式） -->
         <!-- 小浣熊验证码的保底承载：没有悬浮窗权限时用它自己的窗口装 WebView。

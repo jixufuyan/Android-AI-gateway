@@ -34,6 +34,7 @@ import dev.aigw.core.provider.WebLoginTicket
 import dev.aigw.core.provider.antigravity.AntigravityProvider
 import dev.aigw.core.provider.chatglm.ChatglmProvider
 import dev.aigw.core.provider.dumate.DumateProvider
+import dev.aigw.core.provider.bohr.BohrProvider
 import dev.aigw.core.provider.custom.CustomProvider
 import dev.aigw.core.provider.raccoon.RaccoonProvider
 import dev.aigw.core.provider.trae.TraeProvider
@@ -1429,6 +1430,10 @@ class GatewayEngine(
                     }
                     account
                 }
+                // 玻尔：交付物是 brmToken / "brmToken=..."；importCredentials
+                // 内部走门户读账户 + 自动取/建网关 Key
+                BohrProvider.ID -> provider.importCredentials(cookie)
+                    ?: return LoginOutcome(LoginState.FAILED, error = "登录未完成")
                 // 智谱清言：交付物是 {token, refreshToken, deviceId} JSON，
                 // importCredentials 内部会验活（user/info）——站点对未登录访客
                 // 也下发匿名 chatglm_token cookie，不验活会导入空账号

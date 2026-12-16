@@ -37,8 +37,8 @@ android {
         // 版本号策略：跟随上游主线的 patch 序列，不回退、也不另起大版本。
         // 上游已发 2.38.5（源码 2.38.5 / 235），本 fork 当前发布线 2.38.8（248）。
         // versionCode 严格单调递增，保证能覆盖安装（历史上出现过 239~248 的滚动号）。
-        versionCode = 249
-        versionName = "2.38.9"
+        versionCode = 250
+        versionName = "2.39.0"
     }
 
     buildFeatures {

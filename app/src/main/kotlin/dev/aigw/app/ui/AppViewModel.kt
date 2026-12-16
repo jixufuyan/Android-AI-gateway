@@ -355,6 +355,8 @@ data class AppUiState(
     val startOnBoot: Boolean = false,
     /** 实时状态通知（仅网关有请求在途时显示）是否开启，默认开。 */
     val liveNotification: Boolean = true,
+    /** 自动签到开关（默认开）：开启后每天第一次打开 App 自动批量签到。 */
+    val autoCheckin: Boolean = true,
     /** 模型开放名单：只对外暴露勾选的模型。 */
     val modelExposure: dev.aigw.core.gateway.ModelExposureSettings = dev.aigw.core.gateway.ModelExposureSettings(),
     /** 故障转移与并发配置。 */
@@ -436,6 +438,7 @@ private class Snapshot(
     val failover: dev.aigw.core.failover.ModelFailoverSettings,
     val overlayKeepAlive: Boolean,
     val liveNotification: Boolean,
+    val autoCheckin: Boolean,
     val startOnBoot: Boolean,
     val clientKeys: List<dev.aigw.core.gateway.ClientKey>,
     val clientKeyUsages: Map<String, dev.aigw.core.gateway.KeyUsage>,
@@ -546,6 +549,10 @@ class AppViewModel(
         // 与 GatewayService 侧的巡检共用同一个引擎实例，CAS + 台账保证不会重复。
         viewModelScope.launch(Dispatchers.IO) {
             runCatching {
+                // 设置里的「自动签到」开关：关着就不跑
+                if (!dev.aigw.app.data.KeepAlivePrefs.autoCheckinEnabled(engine.store())) {
+                    return@runCatching
+                }
                 val auto = engine.autoCheckin
                 if (auto.shouldRun()) auto.tick()
             }
@@ -591,6 +598,7 @@ class AppViewModel(
                     failover = engine.failoverSettings(),
                     overlayKeepAlive = dev.aigw.app.data.KeepAlivePrefs.overlayEnabled(engine.store()),
                     liveNotification = dev.aigw.app.data.KeepAlivePrefs.liveNotificationEnabled(engine.store()),
+                    autoCheckin = dev.aigw.app.data.KeepAlivePrefs.autoCheckinEnabled(engine.store()),
                     startOnBoot = dev.aigw.app.data.KeepAlivePrefs.startOnBoot(engine.store()),
                     clientKeys = engine.clientKeyStore.list(),
                     clientKeyUsages = engine.clientKeyStore.list().associate { it.id to engine.clientKeyUsage.usageOf(it.id) },
@@ -626,6 +634,7 @@ class AppViewModel(
                 failover = snapshot.failover,
                 overlayKeepAlive = snapshot.overlayKeepAlive,
                 liveNotification = snapshot.liveNotification,
+                autoCheckin = snapshot.autoCheckin,
                 startOnBoot = snapshot.startOnBoot,
                 clientKeys = snapshot.clientKeys,
                 clientKeyUsages = snapshot.clientKeyUsages,
@@ -1106,6 +1115,17 @@ class AppViewModel(
             }
             dev.aigw.app.service.LiveStatusNotifier.setEnabled(app, enabled)
             notice(if (enabled) "实时状态通知已开启" else "实时状态通知已关闭")
+        }
+    }
+
+    /** 自动签到开关：落盘 + 更新 state（开启后下次巡检会按台账判断是否今日已签）。 */
+    fun setAutoCheckin(enabled: Boolean) {
+        _state.value = _state.value.copy(autoCheckin = enabled)
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                dev.aigw.app.data.KeepAlivePrefs.setAutoCheckinEnabled(engine.store(), enabled)
+            }
+            notice(if (enabled) "自动签到已开启" else "自动签到已关闭")
         }
     }
 
