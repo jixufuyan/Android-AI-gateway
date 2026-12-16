@@ -17,7 +17,7 @@
 工具默认两个远端都拉，自动挑「分叉最少」的那个合。
 
 > 上次你说的「新增了一个供应商」= `antigravity`（在原上游里）和 `newapi`（在 fork 里）。
-> 你这版二改（2.38.6）**已经有 antigravity / chatgpt / autoglm / chatglm / dumate**，
+> 你这版二改 **已经有 antigravity / chatgpt / autoglm / chatglm / dumate / bohr**，
 > 真正缺的是 `newapi` 那套自动签到。
 
 ---
@@ -54,7 +54,7 @@ cd /path/to/Android-AI-gateway && sh sync-upstream.sh
 
 把这一整段连同仓库一起给 AI：
 
-> 这是 Android-AI-gateway 的二改仓库，当前分支 `ide`（版本 2.38.6 / versionCode 246）。
+> 这是 Android-AI-gateway 的二改仓库，当前分支 `ide`（版本 2.39.1 / versionCode 251）。
 > 目录里有 `sync-upstream.sh`。请：
 > 1. 执行 `sh sync-upstream.sh --no-build`
 > 2. 如果它列出「需要手工合并的文件」，逐个打开把 `<<<<<<<` / `=======` / `>>>>>>>`
@@ -65,7 +65,7 @@ cd /path/to/Android-AI-gateway && sh sync-upstream.sh
 >    `app/build/outputs/apk/debug/app-debug.apk` 给我
 >
 > 注意：发版前才升 `app/build.gradle.kts` 里的 `versionCode/versionName`，
-> 且必须跟随上游 patch 序列（上游 2.38.5 → 本仓库 2.38.6），不要另起 2.39.x。构建失败时先跑 `git reset --hard` 回到合并前再说。
+> 且必须跟随上游 patch 序列递增（当前 2.39.1 / 251）。构建失败时先跑 `git reset --hard` 回到合并前再说。
 
 ---
 

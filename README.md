@@ -7,7 +7,7 @@ Android 上运行的本地 AI 模型聚合网关：把多家私有 AI 服务账�
 `Kotlin` · `Jetpack Compose` · `NanoHTTPD` · `Gradle` · `minSdk 26 / targetSdk 36`
 
 > **本仓库是 [xibai6668/Android-AI-gateway](https://github.com/xibai6668/Android-AI-gateway) 的分支（fork）。**
-> 上游负责网关内核与大部分供应商协议，本分支在上游基础上补充了 **AutoGLM / ChatGLM / Dumate** 三家供应商、自动跟随上游的发布流水线、以及若干体验修正。
+> 上游负责网关内核与大部分供应商协议，本分支在上游基础上补充了 **AutoGLM / ChatGLM / Dumate / 玻尔** 四家供应商、自动跟随上游的发布流水线、以及若干体验修正。
 > 版本号跟随上游 patch +1 递增，与上游的 `2.x` 不是同一条线，**不要按版本号大小比较两者**。
 
 ---
@@ -39,7 +39,7 @@ Android 上运行的本地 AI 模型聚合网关：把多家私有 AI 服务账�
 
 **供应商**
 
-- **内置**：Trae、WorkBuddy / CodeBuddy、Antigravity、ChatGPT、Loomy、小浣熊（商汤）、**AutoGLM（智谱）**、**ChatGLM（智谱）**、**Dumate**、GitHub Copilot，以及任意自定义 OpenAI 兼容中转站。
+- **内置**：Trae、WorkBuddy / CodeBuddy、Antigravity、ChatGPT、Loomy、小浣熊（商汤）、**AutoGLM（智谱）**、**ChatGLM（智谱）**、**Dumate**、**玻尔（Bohrium）**、GitHub Copilot，以及任意自定义 OpenAI 兼容中转站。
 - **同款模型 Failover**：首选供应商失败或无可用账号时，自动切换到拥有同款模型的其他供应商。
 - **倍率数据自动更新**：模型计费倍率（以及限时折扣）放在仓库的 `config/model-rates.json`，App 自启动后每 12 小时自动拉一次，失败退避 30 分钟且不清空旧值。
 
@@ -68,6 +68,7 @@ Android 上运行的本地 AI 模型聚合网关：把多家私有 AI 服务账�
 | **AutoGLM 供应商** | 智谱 AutoGLM。登录走 `agent-send-code` → `agent-login`（两者必须复用同一 `device_id`）；对话是 OpenAI 兼容端点，但认证头是 **`X-Authorization`** 而非 `Authorization`；签名 API 用 `X-Auth-Sign = md5("100003&" + ts + "&" + 盐)`。模型表以服务端 `autoclaw-model-config` 为准，本地表只作兜底。 |
 | **ChatGLM 供应商** | 智谱清言（`agentmore.chatglm.cn`）。会话走 `agent-api/conversation` + `agent-api/stream`，不是标准 chat/completions；签名盐随官方 Web 端分发，`project/list` 的 agent 列表带 TTL 缓存。 |
 | **Dumate 供应商** | 百度搭子。走网页链路：浏览器登录 `www.dumate.cn` 拿 cookie，换 1 小时有效的 bearer token，再直连云端网关的 OpenAI 兼容端点（`dumate-svc.baidu.com/gateway/apis/v1`）。桌面客户端那条路是本地 `:8980` 的 Go 后端 + `%APPDATA%\qianfan-desktop-app\auth.json`，依赖 Windows 路径，Android 上无法复现，所以没有实现。 |
+| **玻尔（Bohrium）供应商** | 玻尔·科学空间。移植自开源插件 magpie-bohr / magpie-plugin-bohrium：模型网关 `open.bohrium.com/openapi/model-gateway/v1` 是标准 OpenAI 兼容（`Bearer cpa_` Key）；门户/平台/社区用登录 token `brmToken`（JWT）读光子余额与每日任务。**光子=额度**；签到 = 社区每日任务（5 类体验链路：Web/客户端/文献阅读/学术写作/App）；倍率取 sigma 模型目录的 `presentation.usageMultiplier`。 |
 | **自动跟随上游**（本分支新增） | GitHub Actions 每 6 小时拉一次上游，自动三方合并、跑守卫校验、构建签名包并发 Release。详见 [自动跟随上游](#自动跟随上游)。 |
 | **版本号规则**（本分支新增） | `versionName` = 上游 patch + 1，`versionCode` = 上游 code + 1。上游发新版本时由 CI 自动计算，不手工改。 |
 | **Release 正文**（本分支新增） | 照抄上游 `android-release.yml` 的 `git log -- app core` 汇总逻辑，正文只列真实的应用相关提交，不额外添加说明。 |
@@ -77,6 +78,7 @@ Android 上运行的本地 AI 模型聚合网关：把多家私有 AI 服务账�
 | **请求改写开关与胶囊对齐**（修复） | 入口胶囊原先只判断内容非空、不看开关，于是「填了字但没开开关」也显示成已启用，与真实发往上游的内容不符。改为**开关开着 && 内容非空**才显示。追加开关默认关闭；内容为空时点击会被拦下并提示先填内容；内容被清空时自动关掉开关。 |
 | **长表单输入框不被键盘遮挡**（修复） | `enableEdgeToEdge()` 下 `windowSoftInputMode=adjustResize` 不再收缩窗口，而 `PageScaffold` 没有 `imePadding`，键盘直接盖住靠底部的输入框。给 `PageScaffold` 内容区加 `imePadding()`（置于 `verticalScroll` 之前，否则只加底部空白而视口不变）；`AppTextField` 再加聚焦后 `bringIntoView`（延迟 160ms 等键盘动画完成），21 个页面与全部输入框一次覆盖。 |
 | **倍率数据自动更新**（本分支新增） | 上游原本把倍率写死在各家 provider 常量里，一次调价就得发版；且只有 CodeBuddy（目录 `credits` 串）、Trae（本地表）、Today 有值，其余供应商模型页一片空白。本分支补入 `core/rate/`：`config/model-rates.json` 远程表 + 12 小时自动拉取（失败 30 分钟退避、不清空旧值、多镜像×多仓库回退）+ 台账三层优先级（现场 > 远程 > 编译期兜底）。模型目录出网关前统一 `withRates()` 补字段，新增供应商不必自己维护倍率表。 |
+| **自动签到开关**（本分支新增） | 设置里新增「自动签到 · AUTO CHECKIN」开关（默认开启）：开启后每天第一次打开 App 自动执行批量签到（今日已签到的账号按台账秒跳过）。开关落盘 `checkin/auto_enabled`，服务巡检与冷启动两处都先判它。 |
 | **倍率只显示一行脚注**（本分支取舍） | 上游把「倍率数据」做成列表第一条的整块 `RateSyncCard`，抢了模型列表的视线，也和行内「倍率 0.29×」是同一件事的两种形态。本分支改为页头下方一行极淡脚注（`RateFootnote`，可点刷新），数字本身仍在每个模型行里。 |
 
 **刻意保留的上游行为**：账号池锁优化、SSE 终止帧补齐、模型级冷却、并发闸门、应用内更新、容错页、悬浮保活，均原样保留。
@@ -173,7 +175,7 @@ Provider 实现       上游私有协议 ⇄ OpenAI 协议（双向转换封死�
 | `:cli` | 纯 JVM 命令行 | 在本机直接起网关做端到端联调，或不打开 App 也能导入账号 / 签到 / 查用量与日志；可执行名 `aigw` |
 | `:app` | Android 应用 | Compose UI、前台服务与保活、加密存储实现、控制中心磁贴 |
 
-供应商协议实现位于 `core/src/main/kotlin/dev/aigw/core/provider/`，每家的私有协议细节都封装在各自子包内（`trae/`、`codebuddy/`、`antigravity/`、`chatgpt/`、`loomy/`、`raccoon/`、`autoglm/`、`chatglm/`、`dumate/`、`custom/`），互不干扰。
+供应商协议实现位于 `core/src/main/kotlin/dev/aigw/core/provider/`，每家的私有协议细节都封装在各自子包内（`trae/`、`codebuddy/`、`antigravity/`、`chatgpt/`、`loomy/`、`raccoon/`、`autoglm/`、`chatglm/`、`dumate/`、`bohr/`、`custom/`），互不干扰。
 
 协议转换层位于 `core/src/main/kotlin/dev/aigw/core/protocol/`：`OpenAiGemini.kt`（OpenAI ⇄ Gemini）、`AnthropicProtocol.kt`（Anthropic ⇄ OpenAI）。
 
@@ -271,6 +273,7 @@ curl http://127.0.0.1:8790/v1/messages \
 | `autoglm` | **AutoGLM（智谱）** | `autoglm-acceleration-api.zhipuai.cn` | **本分支新增**。认证头是 `X-Authorization`；登录需复用同一 `device_id` |
 | `chatglm` | **ChatGLM / 智谱清言** | `agentmore.chatglm.cn` | **本分支新增**。走 `agent-api/conversation` + `agent-api/stream`，非标准 chat/completions |
 | `dumate` | **Dumate（百度搭子）** | `dumate-svc.baidu.com/gateway/apis/v1` | **本分支新增**。仅实现网页链路：浏览器登录 `www.dumate.cn` 拿 cookie，换 1 小时 bearer token 后直连云端 OpenAI 兼容网关。桌面客户端那条路依赖 Windows 路径，Android 上无法复现 |
+| `bohr` | **玻尔（Bohrium）** | `open.bohrium.com/openapi/model-gateway/v1` | **本分支新增**。OpenAI 兼容网关（`Bearer cpa_` Key）；门户/平台/社区用 `brmToken`（JWT）读光子与任务。网页登录自动取/建 Key；光子=额度；每日任务签到 + 任务中心；倍率取 sigma 目录 `usageMultiplier` |
 | `github-copilot` | GitHub Copilot | `api.githubcopilot.com` | 设备码登录 → 换短期 token；**必须带官方客户端指纹头**，否则 401 |
 | `custom:<key>` | 自定义 | 用户填写的 baseUrl | 任意 OpenAI 兼容中转站，一个 key = 一个账号 |
 
