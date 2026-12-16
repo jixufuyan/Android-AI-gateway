@@ -113,6 +113,10 @@
 | `provider/trae/` | 字节 Trae SOLO 通道（最重的协议转换）| |
 | `provider/loomy/` | 讯飞 Loomy（HTTP 200 + 业务码陷阱）| 模型目录 `modalities.input`/扁平 `input_modalities` 的 audio 位要采集，转写靠它路由；2.0 起对话须带 `X-Loomy-Client` 等身份头与 `charset=utf-8` |
 | `provider/raccoon/` | 商汤小浣熊（`xiaohuanxiong.com`，web 通道，网页回调登录）| OpenAI 结构包在 `data` 里、`delta` 是字符串；字段用标准名（v2 是 LiteLLM 层，`max_new_tokens` 会被 500 拒）；有积分余额接口 |
+| `provider/autoglm/` | 智谱 AutoGLM（`autoglm-acceleration-api.zhipuai.cn`）| 认证头 `X-Authorization`；签名 `X-Auth-Sign = md5("100003&"+ts+"&"+盐)` |
+| `provider/chatglm/` | 智谱清言（`agentmore.chatglm.cn`）| 会话走 `agent-api/conversation` + `agent-api/stream`，签名盐随 Web 端分发；`deviceId` 与登录会话绑定 |
+| `provider/dumate/` | 百度搭子（网页链路）| 主域 `dumate.baidu.com`（旧域 `www.dumate.cn` 已迁，旧域 `quota_overview` 回 200 空体）；cookie 换 1 小时 bearer token |
+| `provider/bohr/` | 玻尔·科学空间（`open.bohrium.com/openapi/model-gateway/v1`）| OpenAI 兼容网关（`Bearer cpa_` Key）；门户 `x-bohrium-token` / 平台 `Bearer brmToken` / 社区 `Cookie brmToken`；光子=额度；每日任务签到；倍率取 sigma 目录 `usageMultiplier` |
 | `provider/custom/` | 任意 OpenAI 兼容中转站 | 一个 key = 一个账号 |
 | `store/KeyValueStore.kt` | 存储抽象（App 侧用 EncryptedSharedPreferences 实现）；`flush()` 默认空实现，供合并提交型存储强刷 | |
 | `store/BatchedKeyValueStore.kt` | 把 `logs/`、`usage/`、`clientkey/` 写入合并后交后台线程提交；凭证/设置/登录态仍同步落盘 | **读己所写**（未提交值先查内存）、**不丢写**（提交成功才按值摘除）、提交失败留待下轮不重试风暴；代价是提交窗口内的数据只存在内存里，靠 `flush()` 兜底 |
