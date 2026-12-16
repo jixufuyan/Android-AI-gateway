@@ -57,7 +57,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
-import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -290,8 +290,14 @@ internal fun HomeTopologyWidget(state: AppUiState, modifier: Modifier = Modifier
             val displayBranches = if (branches.size > 4) branches.take(maxVisibleBranches) else branches
             val remainingCount = if (branches.size > 4) branches.size - maxVisibleBranches else 0
 
-            // 连线要按各行的真实位置扇出，先把容器、中枢与每一行在 root 坐标系里的矩形量出来
-            var containerRect by remember { mutableStateOf<Rect?>(null) }
+            // 连线要按各行的真实位置扇出，先把容器、中枢与每一行量出来。
+            //
+            // 这里**必须用容器局部坐标**（localBoundingBoxOf，clipBounds = false），
+            // 不能用 boundsInRoot()：后者是带裁切的窗口坐标——页面往下滑、拓扑卡滚出
+            // 视口顶部时裁剪框会把 rect 的地图裁小，hub.center.y - box.top 越来越小，
+            // 连线就一路往上飘（用户实报「下滑时连线向上偏移、还能滑就一直偏」）。
+            // localBoundingBoxOf 在容器坐标系里算，跟滚动/裁切完全无关。
+            var containerCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
             var hubRect by remember { mutableStateOf<Rect?>(null) }
             val rowRects = remember { mutableStateMapOf<String, Rect>() }
             var otherRect by remember { mutableStateOf<Rect?>(null) }
@@ -300,10 +306,9 @@ internal fun HomeTopologyWidget(state: AppUiState, modifier: Modifier = Modifier
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .onGloballyPositioned { containerRect = it.boundsInRoot() },
+                    .onGloballyPositioned { coords -> containerCoords = coords },
             ) {
                 TopologyWiresCanvas(
-                    container = containerRect,
                     hub = hubRect,
                     rows = rowRects,
                     branches = branchById,
@@ -326,7 +331,10 @@ internal fun HomeTopologyWidget(state: AppUiState, modifier: Modifier = Modifier
                         gold = gold,
                         goldEnd = goldEnd,
                         hasActive = hasActive,
-                        modifier = Modifier.onGloballyPositioned { hubRect = it.boundsInRoot() },
+                        modifier = Modifier.onGloballyPositioned { child ->
+                            val base = containerCoords ?: return@onGloballyPositioned
+                            hubRect = base.localBoundingBoxOf(child, clipBounds = false)
+                        },
                     )
 
                     Column(
@@ -342,8 +350,10 @@ internal fun HomeTopologyWidget(state: AppUiState, modifier: Modifier = Modifier
                                 branchColor = branchColor,
                                 gold = gold,
                                 isRunning = isRunning,
-                                modifier = Modifier.onGloballyPositioned {
-                                    rowRects[branch.providerId] = it.boundsInRoot()
+                                modifier = Modifier.onGloballyPositioned { child ->
+                                    val base = containerCoords ?: return@onGloballyPositioned
+                                    rowRects[branch.providerId] =
+                                        base.localBoundingBoxOf(child, clipBounds = false)
                                 },
                             )
                         }
@@ -352,7 +362,11 @@ internal fun HomeTopologyWidget(state: AppUiState, modifier: Modifier = Modifier
                             val otherUsable = branches.drop(maxVisibleBranches).sumOf { it.usableAccounts }
                             Box(
                                 modifier = Modifier
-                                    .onGloballyPositioned { otherRect = it.boundsInRoot() }
+                                    .onGloballyPositioned { child ->
+                                        val base = containerCoords ?: return@onGloballyPositioned
+                                        otherRect =
+                                            base.localBoundingBoxOf(child, clipBounds = false)
+                                    }
                                     .clip(RoundedCornerShape(6.dp))
                                     .background(MaterialTheme.colorScheme.surfaceContainerHighest)
                                     .padding(horizontal = 8.dp, vertical = 1.dp),
@@ -447,7 +461,6 @@ private fun ProviderBranchRow(
  */
 @Composable
 private fun BoxScope.TopologyWiresCanvas(
-    container: Rect?,
     hub: Rect?,
     rows: Map<String, Rect>,
     branches: Map<String, TopologyProviderBranch>,
@@ -457,12 +470,12 @@ private fun BoxScope.TopologyWiresCanvas(
     goldEnd: Color,
     phase: State<Float>,
 ) {
-    val box = container ?: return
     val hubBox = hub ?: return
     val idleColor = MaterialTheme.colorScheme.outlineVariant
     Canvas(modifier = Modifier.matchParentSize()) {
-        val startX = hubBox.right - box.left - 2.dp.toPx()
-        val startY = hubBox.center.y - box.top
+        // 所有 rect 都已是容器局部坐标，直接量差即可（不再减 container.left/top）
+        val startX = hubBox.right - 2.dp.toPx()
+        val startY = hubBox.center.y
         val progress = phase.value
 
         val targets = ArrayList<Triple<Rect, Float, Boolean>>()
@@ -473,8 +486,8 @@ private fun BoxScope.TopologyWiresCanvas(
         other?.let { targets.add(Triple(it, 0.08f, false)) }
 
         targets.forEach { (rect, weight, active) ->
-            val endX = rect.left - box.left
-            val endY = rect.center.y - box.top
+            val endX = rect.left
+            val endY = rect.center.y
             val dx = endX - startX
             val path = Path().apply {
                 moveTo(startX, startY)
