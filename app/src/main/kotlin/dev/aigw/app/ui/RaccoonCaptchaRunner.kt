@@ -557,7 +557,7 @@ object RaccoonCaptchaRunner {
      * <p>结构：外层 IIFE + try/catch，内部 r2/env/mk/poke/init/go/load 六个函数，
      * 括号必须严格配对（历史上出过一次多一个右花括号导致整段语法错误）。</p>
      */
-    private fun buildJs(): String = buildString(4096) {
+    internal fun buildJs(): String = buildString(4096) {
         append("(function(){try{")
         append("if(window._cs)return;window._cs=true;")
         append("function r2(k,s,b){try{XHX.r(String(k),String(s),String(b||''));}catch(e){}}")
@@ -616,7 +616,7 @@ object RaccoonCaptchaRunner {
         append("var rt=tr?tr.getBoundingClientRect():(tc?tc.getBoundingClientRect():null);")
         append("if(!er){r2('slideRect',0,'none');return;}")
         append("r2('slideRect',0,[er.left,er.top,er.width,er.height,(rt?rt.width:300)].join(','));")
-        append("}catch(e){r2('slideErr',0,String(e));}}")
+        append("}catch(e){r2('slideErr',0,String(e));}};")
 
         // 初始化 SDK：唯一目的就是拿到 captcha_param
         append("function init(mode,phase){try{")
