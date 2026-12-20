@@ -18,6 +18,8 @@ internal object BohrErrors {
         "登录态已失效", "登录已失效", "登录已经过期", "未登录", "请重新登录",
         "not signed in", "login expired", "session expired", "invalid api key",
         "invalid_api_key", "unauthorized", "authfailed",
+        // Sigma LLM 401 的固定文案（{"code":401,"error":{"message":"unauthenticated"}}）
+        "unauthenticated", "token is expired", "token expired", "invalid token",
     )
 
     private val QUOTA_MARKERS = listOf(
@@ -49,10 +51,17 @@ internal object BohrErrors {
         return null
     }
 
-    /** 业务码是否表示登录态失效（401x 段或 4100403）。 */
+    /**
+     * 业务码是否表示登录态失效。
+     *
+     * 两种形状都认：
+     * - 玻尔旧网关的 401x 段（4010..4019）与 4100403；
+     * - Sigma LLM 直接用 HTTP 语义当 code：`{"code":401,"error":{"message":"unauthenticated"}}`。
+     */
     fun isSessionDeadCode(code: Long?): Boolean {
         if (code == null) return false
         if (code == BohrConstants.CODE_SIGNIN_4100403) return true
+        if (code == 401L) return true
         return code in 4010..4019
     }
 

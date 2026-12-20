@@ -1,14 +1,19 @@
 package dev.aigw.core.provider.dumate
 
+import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpServer
 import java.net.InetSocketAddress
 
 /**
- * 本地假上游：模拟搭子的两个端点（cookie→token、OpenAI 兼容网关）。
+ * 本地假上游：模拟搭子的两个端点（cookie→token、OpenAI 兼容网关）以及双端签到。
  *
  * 为什么用真实 HTTP 而不是 mock 掉 HTTP 层：这条链路的坑几乎全在协议细节上
- * （HTTP 200 + 业务码、SSE 首块、真实模型响应头、信封层级），把它们替换成
- * 假对象就等于把要验证的东西删掉了。起一个真 socket 才能测到真实行为。
+ * （HTTP 200 + 业务码、SSE 首块、真实模型响应头、信封层级、双端请求头），
+ * 把它们替换成假对象就等于把要验证的东西删掉了。起一个真 socket 才能测到真实行为。
+ *
+ * 签到按真实上游建模：`hasIssued` **按端**记（web / desktop 各一份），
+ * `totalPoints` 共享；web 端 POST 领 200 分，desktop 端领 300 分。
+ * 这个假上游同时也是 console 域（自定义 webBase 时 consoleBase 与它相同）。
  */
 internal class FakeDumateUpstream {
 
@@ -25,19 +30,45 @@ internal class FakeDumateUpstream {
 
     /** 账号信息接口的行为。 */
     @Volatile var userInfoStatus: Int = 200
-    @Volatile var userInfoBody: String = """{"code":0,"result":{"uid":"u-123","nickname":"测试号"}}"""
+    @Volatile var userInfoBody: String =
+        """{"code":0,"result":{"uid":"u-123","nickname":"测试号","bceAccountId":"acc-123"}}"""
 
     /** 积分接口。 */
     @Volatile var quotaStatus: Int = 200
     @Volatile var quotaBody: String =
         """{"code":0,"result":{"totalPoints":1000,"usedPoints":250,"isSubscribed":true}}"""
 
-    /** 签到接口。 */
-    @Volatile var bonusStatus: Int = 200
-    @Volatile var bonusBody: String = """{"code":0,"result":{"points":50}}"""
+    // ------------------------------------------------------------------ 双端签到
 
-    /** 记录最近一次对话请求的头与体，用于断言「认证头/请求体有没有原样转发」。 */
+    /** 签到状态（loginBonusInfo）的覆写：非空就原样回，不按状态机走。 */
+    @Volatile var infoStatus: Int = 200
+    @Volatile var infoBodyOverride: String = ""
+
+    /** web 端 POST 的覆写（status != 200 或 body 非空时生效）。 */
+    @Volatile var bonusStatus: Int = 200
+    @Volatile var bonusBody: String = ""
+
+    /** desktop 端 POST 的覆写（status != 200 或 body 非空时生效）。 */
+    @Volatile var desktopBonusStatus: Int = 200
+    @Volatile var desktopBonusBody: String = ""
+
+    /** 两端今天是否已领（按端记，与真实上游一致）。 */
+    @Volatile var hasIssuedWeb: Boolean = false
+    @Volatile var hasIssuedDesktop: Boolean = false
+
+    /** 账户共享的总积分（带两位小数的字符串，与真实上游一致）。 */
+    @Volatile var totalPoints: String = "1000.00"
+
+    /** 记录最近一次请求的头，供断言「双端头有没有带对」。 */
     @Volatile var lastChatHeaders: Map<String, String> = emptyMap()
+    @Volatile var lastBonusHeaders: Map<String, String> = emptyMap()
+    @Volatile var lastDesktopBonusHeaders: Map<String, String> = emptyMap()
+    @Volatile var lastWebInfoHeaders: Map<String, String> = emptyMap()
+    @Volatile var lastDesktopInfoHeaders: Map<String, String> = emptyMap()
+
+    /** web / desktop 两端 POST 各被调用了几次。 */
+    @Volatile var webBonusCalls: Int = 0
+    @Volatile var desktopBonusCalls: Int = 0
 
     /** 只让第一次对话失败（验证 401 强刷重试）。 */
     @Volatile var chatFailFirst: Boolean = false
@@ -68,12 +99,58 @@ internal class FakeDumateUpstream {
         s.createContext("/api/dumate/points/quota_overview") { ex ->
             respond(ex, quotaStatus, quotaBody, "application/json")
         }
+        s.createContext("/api/dumate/points/loginBonusInfo") { ex ->
+            val headers = headerMap(ex)
+            val desktop = isDesktop(ex)
+            if (desktop) lastDesktopInfoHeaders = headers else lastWebInfoHeaders = headers
+            if (infoBodyOverride.isNotEmpty()) {
+                respond(ex, infoStatus, infoBodyOverride, "application/json")
+                return@createContext
+            }
+            val issued = if (desktop) hasIssuedDesktop else hasIssuedWeb
+            respond(
+                ex,
+                200,
+                """{"code":0,"result":{"hasIssued":$issued,"totalPoints":"$totalPoints","totalTimes":1,"signInDays":[]}}""",
+                "application/json",
+            )
+        }
         s.createContext("/api/dumate/points/loginBonus") { ex ->
-            respond(ex, bonusStatus, bonusBody, "application/json")
+            val headers = headerMap(ex)
+            val desktop = isDesktop(ex)
+            if (desktop) {
+                lastDesktopBonusHeaders = headers
+                desktopBonusCalls += 1
+                if (desktopBonusStatus != 200 || desktopBonusBody.isNotEmpty()) {
+                    respond(ex, desktopBonusStatus, desktopBonusBody, "application/json")
+                    return@createContext
+                }
+                if (hasIssuedDesktop) {
+                    respond(ex, 200, """{"code":410105,"success":false,"message":"您当前版本无法参加此活动，请更新成最新版本"}""", "application/json")
+                    return@createContext
+                }
+                hasIssuedDesktop = true
+                totalPoints = (totalPoints.toBigDecimal() + java.math.BigDecimal("300")).toPlainString()
+                respond(ex, 200, """{"code":0,"result":true}""", "application/json")
+                return@createContext
+            }
+            lastBonusHeaders = headers
+            webBonusCalls += 1
+            if (bonusStatus != 200 || bonusBody.isNotEmpty()) {
+                respond(ex, bonusStatus, bonusBody, "application/json")
+                return@createContext
+            }
+            if (hasIssuedWeb) {
+                respond(ex, 200, """{"code":0,"result":true}""", "application/json")
+                return@createContext
+            }
+            hasIssuedWeb = true
+            totalPoints = (totalPoints.toBigDecimal() + java.math.BigDecimal("200")).toPlainString()
+            respond(ex, 200, """{"code":0,"result":true}""", "application/json")
         }
         s.createContext("/gateway/apis/v1/chat/completions") { ex ->
             chatCallCount += 1
-            lastChatHeaders = ex.requestHeaders.entries.associate { (k, v) -> k.lowercase() to (v.firstOrNull().orEmpty()) }
+            lastChatHeaders = headerMap(ex)
             lastChatBody = ex.requestBody.readBytes().toString(Charsets.UTF_8)
             val failNow = chatFailFirst && chatCallCount == 1
             if (chatRealModel.isNotEmpty()) ex.responseHeaders.add(DumateConstants.REAL_MODEL_HEADER, chatRealModel)
@@ -90,8 +167,16 @@ internal class FakeDumateUpstream {
         server = null
     }
 
+    private fun headerMap(ex: HttpExchange): Map<String, String> =
+        ex.requestHeaders.entries.associate { (k, v) -> k.lowercase() to (v.firstOrNull().orEmpty()) }
+
+    /** 是不是客户端（desktop）那一端：看 X-Dumate-Client-Type 头。 */
+    private fun isDesktop(ex: HttpExchange): Boolean =
+        ex.requestHeaders.getFirst(DumateConstants.CLIENT_TYPE_HEADER)
+            ?.equals(DumateConstants.CLIENT_TYPE_DESKTOP, ignoreCase = true) == true
+
     private fun respond(
-        ex: com.sun.net.httpserver.HttpExchange,
+        ex: HttpExchange,
         status: Int,
         body: String,
         contentType: String,

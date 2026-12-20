@@ -39,6 +39,12 @@ data class DumateEndpoints(
      */
     val webBaseAlt: String =
         if (webBase == DumateConstants.WEB_BASE) DumateConstants.WEB_BASE_ALT else webBase,
+    /**
+     * BCE 控制台域（客户端那一半签到打它）。自定义 [webBase] 时默认与主域相同，
+     * 理由同上：单测不能外联真上游。
+     */
+    val consoleBase: String =
+        if (webBase == DumateConstants.WEB_BASE) DumateConstants.CONSOLE_BASE else webBase,
     val gatewayBase: String = "https://${DumateConstants.GATEWAY_HOST}${DumateConstants.GATEWAY_PREFIX}",
 )
 
@@ -62,6 +68,72 @@ internal class DumateHttp(private val endpoints: DumateEndpoints = DumateEndpoin
         put("Origin", base)
         put("User-Agent", DumateConstants.USER_AGENT)
         if (json) put("Content-Type", "application/json")
+    }
+
+    /**
+     * 控制台（PC 端）业务接口头：和官方桌面客户端 `bceConsoleRequest` 一致。
+     *
+     * 2026-12-20 起签到活动改成「双端领」：服务端按 `X-Dumate-Client-Type` 区分端，
+     * 客户端那一端（desktop）还要带 `dumate-version` 过活动版本闸门（缺了回 410105
+     * 「您当前版本无法参加此活动，请更新成最新版本」），POST 另需 `csrftoken` +
+     * `X-Requested-With` 过 CSRF。控制台域没有 csrf 时一律回「登录凭证已过期」。
+     */
+    private fun consoleHeaders(
+        cookie: String,
+        json: Boolean,
+        csrf: String,
+        deviceId: String,
+    ): Map<String, String> = buildMap {
+        val base = endpoints.consoleBase
+        put("Cookie", cookie)
+        put("Accept", "application/json, text/plain, */*")
+        put("Accept-Language", "zh-CN,zh;q=0.9")
+        put(DumateConstants.CLIENT_TYPE_HEADER, DumateConstants.CLIENT_TYPE_DESKTOP)
+        put(DumateConstants.VERSION_HEADER, DumateConstants.CLIENT_VERSION)
+        put(DumateConstants.CHANNEL_HEADER, DumateConstants.CLIENT_CHANNEL)
+        if (deviceId.isNotEmpty()) put(DumateConstants.DEVICE_ID_HEADER, deviceId)
+        put("Referer", "$base/")
+        put("Origin", base)
+        put("User-Agent", DumateConstants.DESKTOP_USER_AGENT)
+        if (csrf.isNotEmpty()) put(DumateConstants.CSRF_HEADER, csrf)
+        if (json) {
+            put("Content-Type", "application/json")
+            put(DumateConstants.XRW_HEADER, "XMLHttpRequest")
+        }
+    }
+
+    /**
+     * 打控制台（PC 端）业务接口。不做换域兜底：控制台只有这一个域，
+     * 且这条链路只在签到（双端领取）里用。
+     */
+    fun consoleJson(
+        path: String,
+        method: String,
+        cookie: String,
+        csrf: String,
+        deviceId: String,
+        body: String? = null,
+        readTimeoutMs: Int = DumateConstants.WEB_READ_TIMEOUT_MS,
+    ): DumateJsonResult {
+        val conn = try {
+            HttpSupport.open(
+                url = endpoints.consoleBase + path,
+                method = method,
+                headers = consoleHeaders(cookie, json = body != null, csrf = csrf, deviceId = deviceId),
+                body = body,
+                connectTimeoutMs = DumateConstants.CONNECT_TIMEOUT_MS,
+                readTimeoutMs = readTimeoutMs,
+            )
+        } catch (e: Exception) {
+            return DumateJsonResult(0, e.message.orEmpty())
+        }
+        return try {
+            DumateJsonResult(conn.responseCode, HttpSupport.readBody(conn))
+        } catch (e: Exception) {
+            DumateJsonResult(0, e.message.orEmpty())
+        } finally {
+            runCatching { conn.disconnect() }
+        }
     }
 
     /** 云端模型网关：Bearer token。 */

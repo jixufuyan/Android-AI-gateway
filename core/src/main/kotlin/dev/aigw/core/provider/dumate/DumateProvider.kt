@@ -328,52 +328,194 @@ class DumateProvider(
     }
 
     /**
-     * 每日签到（幂等：当天已签上游会如实回「已领取」）。
+     * 每日签到（**双端领取**）。
      *
-     * 判读对齐官方客户端（qianfan-desktop-h5 的 `claim()` → `POST loginBonus`）：
-     * - HTTP 2xx + `code==0` → 成功；`result` 里的奖励字段是**带小数的字符串**，
-     *   用 [DumateCredits.number] 解析（`firstLong` 遇到 "500.00" 会解析失败变 0）；
-     * - **已领取不是失败**：上游用 `hasIssued:true` 或文案「已领取/已签到」表达，
-     *   手动批量签到重复点、或换机重签时最常见的就是它，报失败纯属误导；
-     * - 业务码非 0 且不是「已领取」→ 如实报业务码与消息。
+     * 2026-12-20 起官方签到活动改成「每日签到双端领 500 积分」：
+     * 服务端按 `X-Dumate-Client-Type` 区分端，两端每天**各能领一次**：
+     * - 网页端（`dumate.baidu.com`，`client-type: web`）→ 200 分
+     * - 客户端（`console.bce.baidu.com`，`client-type: desktop`，带 `dumate-version`）→ 300 分
+     *
+     * `loginBonusInfo.hasIssued` 也是**按端**记的（`signInDays` / `totalPoints` 共享）。
+     * 只打 web 端那一发时，PC 端那条活动会回业务码 410105
+     * 「您当前版本无法参加此活动，请更新成最新版本」—— 这就是 12-20 起
+     * 「搭子签到无增量：您当前版本无法参加此活动」的根因。
+     *
+     * 所以这里两端各查一次状态、没领的那端各 POST 一次，再读回 `totalPoints` 增量
+     * 算这一轮拿到多少分（不读 POST 的 `result`，它可能只是布尔 true）。
+     * 任何一端成功就算成功；两端都已领也算成功（幂等）。
      */
     private fun checkin(account: ProviderAccount): ProviderActionResult {
         val parsed = parseOrNull(account) ?: return ProviderActionResult.failure("账号凭证无法解析")
-        val res = http.webJson(DumateConstants.PATH_LOGIN_BONUS, "POST", parsed.cookie, body = "{}")
-        // 签到返回里才有「今天给了多少分」，出问题时要能看到原始响应
-        hooks.onLog("搭子签到接口（HTTP ${res.status}）：${res.body.take(600)}")
-        if (!res.isOk) {
-            if (isAlreadyIssued(res.body)) return ProviderActionResult.success("今天已签到")
-            val (kind, message) = DumateErrors.classify(res.status, res.body)
-            if (kind == ErrorKind.SESSION_DEAD) {
-                hooks.onAccountError(id, account.uid, UpstreamError(kind, message))
-            }
+        val csrf = DumateCookiePick.csrfToken(parsed.cookie).ifEmpty { userInfoUid(parsed.cookie) }
+        val deviceId = deviceIdOf(parsed.cookie)
+        hooks.onLog("搭子签到：双端领取（web 200 + desktop 300），csrf=${csrf.length} 位")
+
+        val webBefore = loginBonusInfo(parsed.cookie, DumateConstants.END_WEB)
+        val desktopBefore = loginBonusInfo(parsed.cookie, DumateConstants.END_DESKTOP)
+        if (webBefore.sessionDead || desktopBefore.sessionDead) {
+            val (kind, message) = DumateErrors.classify(401, webBefore.raw.ifEmpty { desktopBefore.raw })
+            hooks.onAccountError(id, account.uid, UpstreamError(kind, message))
             return ProviderActionResult.failure(message)
         }
-        val root = runCatching { JsonParser.parseString(res.body).asJsonObject }.getOrNull()
-        val code = root?.get("code")?.takeIf { it.isJsonPrimitive }?.let {
-            runCatching { it.asLong }.getOrNull()
-        }
-        if (code != null && code != 0L) {
-            if (isAlreadyIssued(res.body)) return ProviderActionResult.success("今天已签到")
-            if (code == DumateConstants.CODE_SESSION_DEAD || code == DumateConstants.CODE_SESSION_DEAD_ALT) {
-                val (kind, message) = DumateErrors.classify(res.status, res.body)
-                hooks.onAccountError(id, account.uid, UpstreamError(kind, message))
-                return ProviderActionResult.failure(message)
+
+        var startTotal = webBefore.totalPoints.takeIf { it > java.math.BigDecimal.ZERO }
+            ?: desktopBefore.totalPoints
+        var latestTotal = startTotal
+        val claimed = mutableListOf<String>()
+        val skipped = mutableListOf<String>()
+        val errors = mutableListOf<String>()
+
+        for ((end, before) in listOf(
+            DumateConstants.END_WEB to webBefore,
+            DumateConstants.END_DESKTOP to desktopBefore,
+        )) {
+            val label = if (end == DumateConstants.END_WEB) "网页端" else "客户端"
+            if (before.hasIssued) {
+                skipped += label
+                continue
             }
-            return ProviderActionResult.failure(
-                DumateErrors.messageOf(res.body).ifEmpty { "签到未成功（业务码 $code）" },
+            val res = postLoginBonus(parsed.cookie, csrf, deviceId, end)
+            hooks.onLog("搭子签到[$label]（HTTP ${res.status}）：${res.body.take(400)}")
+            val outcome = interpretClaim(res)
+            if (outcome.ok) {
+                claimed += label
+                val after = loginBonusInfo(parsed.cookie, end)
+                if (after.totalPoints > latestTotal) latestTotal = after.totalPoints
+            } else if (outcome.already) {
+                skipped += label
+            } else {
+                errors += "$label：${outcome.message}"
+                if (outcome.sessionDead) {
+                    hooks.onAccountError(id, account.uid, UpstreamError(ErrorKind.SESSION_DEAD, outcome.message))
+                    return ProviderActionResult.failure(outcome.message)
+                }
+            }
+        }
+
+        if (claimed.isNotEmpty()) {
+            // 积分增量：领完再读一次（web 端状态带账户共享的 totalPoints）
+            val afterTotal = loginBonusInfo(parsed.cookie, DumateConstants.END_WEB).totalPoints
+            if (afterTotal > latestTotal) latestTotal = afterTotal
+            val delta = (latestTotal - startTotal).max(java.math.BigDecimal.ZERO)
+            val detail = buildString {
+                append(claimed.joinToString("+"))
+                if (skipped.isNotEmpty()) append("（${skipped.joinToString("+")}今日已领）")
+                append(" 签到成功")
+                if (delta > java.math.BigDecimal.ZERO) append("，获得 ${DumateCredits.format(delta)} 积分")
+            }
+            return ProviderActionResult.success(detail)
+        }
+        if (errors.isEmpty()) {
+            return ProviderActionResult.success("今天已签到（网页端+客户端均已领）")
+        }
+        return ProviderActionResult.failure(errors.joinToString("；"))
+    }
+
+    /** 单端签到状态。会话失效时 [sessionDead] 为 true。 */
+    private class BonusInfo(
+        val hasIssued: Boolean,
+        val totalPoints: java.math.BigDecimal,
+        val raw: String,
+        val sessionDead: Boolean,
+    )
+
+    /** 查一端（web / desktop）的签到状态。 */
+    private fun loginBonusInfo(cookie: String, end: String): BonusInfo {
+        val res = if (end == DumateConstants.END_DESKTOP) {
+            http.consoleJson(
+                DumateConstants.PATH_LOGIN_BONUS_INFO,
+                "GET",
+                cookie,
+                DumateCookiePick.csrfToken(cookie),
+                deviceIdOf(cookie),
+            )
+        } else {
+            http.webJson(DumateConstants.PATH_LOGIN_BONUS_INFO, "GET", cookie)
+        }
+        val code = DumateErrors.codeOf(res.body)
+        val dead = res.status == 401 || DumateErrors.isSessionDeadCode(code) ||
+            (res.status == 302 || res.status == 403 && code == null && res.body.isBlank())
+        if (!res.isOk) {
+            return BonusInfo(false, java.math.BigDecimal.ZERO, res.body, dead)
+        }
+        val payload = unwrap(res.body)
+        val hasIssued = payload?.boolOrNull("hasIssued") == true ||
+            payload?.boolOrNull("claimedToday") == true || payload?.boolOrNull("signed") == true
+        val total = payload?.let {
+            DumateCredits.number(it, "totalPoints", "total_points", "total")
+        } ?: java.math.BigDecimal.ZERO
+        return BonusInfo(hasIssued, total, res.body, dead)
+    }
+
+    /** 单端领取 POST。web 走 dumate.baidu.com，desktop 走 console（带 csrftoken + 版本头）。 */
+    private fun postLoginBonus(cookie: String, csrf: String, deviceId: String, end: String): DumateJsonResult =
+        if (end == DumateConstants.END_DESKTOP) {
+            http.consoleJson(
+                DumateConstants.PATH_LOGIN_BONUS,
+                "POST",
+                cookie,
+                csrf,
+                deviceId,
+                body = "{}",
+            )
+        } else {
+            http.webJson(DumateConstants.PATH_LOGIN_BONUS, "POST", cookie, body = "{}")
+        }
+
+    /** 一次领取 POST 的判读。 */
+    private class ClaimOutcome(
+        val ok: Boolean,
+        val already: Boolean = false,
+        val sessionDead: Boolean = false,
+        val message: String = "",
+    )
+
+    private fun interpretClaim(res: DumateJsonResult): ClaimOutcome {
+        if (!res.isOk) {
+            if (isAlreadyIssued(res.body)) return ClaimOutcome(ok = false, already = true)
+            val (kind, message) = DumateErrors.classify(res.status, res.body)
+            return ClaimOutcome(ok = false, sessionDead = kind == ErrorKind.SESSION_DEAD, message = message)
+        }
+        val code = DumateErrors.codeOf(res.body)
+        if (code != null && code != 0L) {
+            if (isAlreadyIssued(res.body)) return ClaimOutcome(ok = false, already = true)
+            if (DumateErrors.isSessionDeadCode(code)) {
+                val (kind, message) = DumateErrors.classify(res.status, res.body)
+                return ClaimOutcome(ok = false, sessionDead = kind == ErrorKind.SESSION_DEAD, message = message)
+            }
+            if (code == DumateConstants.CODE_ACTIVITY_VERSION) {
+                return ClaimOutcome(
+                    ok = false,
+                    message = DumateErrors.messageOf(res.body)
+                        .ifEmpty { "客户端版本过旧，活动要求更新到最新版（业务码 $code）" },
+                )
+            }
+            return ClaimOutcome(
+                ok = false,
+                message = DumateErrors.messageOf(res.body).ifEmpty { "签到未成功（业务码 $code）" },
             )
         }
-        if (isAlreadyIssued(res.body)) return ProviderActionResult.success("今天已签到")
-        val payload = unwrap(res.body)
-        val points = payload?.let {
-            DumateCredits.number(it, "points", "rewardPoints", "gainPoints", "todayPoints")
-        } ?: java.math.BigDecimal.ZERO
-        return ProviderActionResult.success(
-            if (points > java.math.BigDecimal.ZERO) "签到成功，获得 ${DumateCredits.format(points)} 积分"
-            else "签到请求已完成",
-        )
+        if (isAlreadyIssued(res.body)) return ClaimOutcome(ok = false, already = true)
+        return ClaimOutcome(ok = true)
+    }
+
+    /** user/info 里的 uid：cookie 里没有 `bce-user-info` 时用它当 csrftoken（web 端口径自救）。 */
+    private fun userInfoUid(cookie: String): String {
+        val res = http.webJson(DumateConstants.PATH_USER_INFO, "GET", cookie)
+        if (!res.isOk) return ""
+        val payload = unwrap(res.body) ?: return ""
+        return payload.firstString("bceAccountId", "uid", "userId", "user_id")
+    }
+
+    /** 稳定的设备号：从 cookie 摘要派生（每次请求一致，不随机会话）。 */
+    private fun deviceIdOf(cookie: String): String = "1|web." + stableUuid(cookie)
+
+    private fun stableUuid(seed: String): String {
+        val bytes = java.security.MessageDigest.getInstance("MD5")
+            .digest(seed.toByteArray(Charsets.UTF_8))
+        val hex = bytes.joinToString("") { "%02x".format(it) }
+        return listOf(hex.substring(0, 8), hex.substring(8, 12), hex.substring(12, 16), hex.substring(16, 20), hex.substring(20, 32))
+            .joinToString("-")
     }
 
     /** 「今天已经发过了」的两种上游表达：结果位 `hasIssued` / 文案。 */

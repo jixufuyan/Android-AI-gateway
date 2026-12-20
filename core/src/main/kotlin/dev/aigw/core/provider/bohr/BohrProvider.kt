@@ -76,13 +76,14 @@ class BohrProvider(
         }
         val parsed = parseOrNull(account)
             ?: return ProviderModelCatalogView(models = emptyList(), fromFallback = false, error = "账号凭证无法解析")
-        if (!parsed.hasKey()) {
+        if (!parsed.hasSession()) {
             return ProviderModelCatalogView(
                 models = emptyList(), fromFallback = false,
-                error = "缺少模型网关 Key（请重新网页登录）",
+                error = "缺少登录态 brmToken（现在对话走 Sigma，必须网页登录）",
             )
         }
-        val res = http.gateway("/models", parsed.accessKey, "GET")
+        val acctId = BohrSigma.accountId(parsed.brmToken, parsed.uid)
+        val res = http.sigmaModels(parsed.brmToken, acctId)
         if (!res.isOk) {
             return ProviderModelCatalogView(
                 models = emptyList(), fromFallback = false,
@@ -91,7 +92,7 @@ class BohrProvider(
         }
         // 倍率：sigma 模型目录的 presentation.usageMultiplier（玻尔 App 里显示的倍率）。
         // 按「归一化名字」建索引，因为两边的 id 写法可能不完全一致（大小写/连字符）。
-        val rates = multiplierMap(parsed.brmToken)
+        val rates = multiplierMapFrom(res.body)
         val out = ArrayList<ProviderModel>()
         runCatching {
             val obj = JsonParser.parseString(res.body).asJsonObject
@@ -99,15 +100,18 @@ class BohrProvider(
             if (arr != null) {
                 for (el in arr) {
                     val m = el.takeIf { it.isJsonObject }?.asJsonObject ?: continue
+                    val pres = m.objOrNull("presentation")
+                    if (pres != null && pres.boolOrNull("visible") == false) continue
                     val mid = m.str("id")
                     if (mid.isEmpty()) continue
-                    val name = m.str("name").ifEmpty { mid }
+                    val name = pres?.str("name").orEmpty().ifEmpty { m.str("name") }.ifEmpty { mid }
                     val mult = rates[normalize(mid)] ?: rates[normalize(name)]
                     out.add(
                         ProviderModel(
                             id = mid,
                             name = name,
-                            contextWindow = m.longOrNull("context_length") ?: 0L,
+                            contextWindow = (m.longOrNull("context_length")
+                                ?: pres?.longOrNull("contextLength") ?: 0L),
                             extra = if (mult != null) mapOf("rate" to formatMultiplier(mult) + "×") else emptyMap(),
                         ),
                     )
@@ -116,23 +120,15 @@ class BohrProvider(
         }
         return ProviderModelCatalogView(
             models = out, fromFallback = false,
-            error = if (out.isEmpty()) "网关返回了空的模型列表" else "",
+            error = if (out.isEmpty()) "Sigma 目录返回了空的模型列表" else "",
         )
     }
 
-    /**
-     * 倍率表：sigma 模型目录的 `presentation.usageMultiplier`（玻尔 App 显示的倍率）。
-     *
-     * 按「归一化名字」建索引（去非字母数字 + 小写），两边的 id 写法可能略有差异。
-     * 拿不到返回空表——**绝不编数字**（RateBook 的约定：没有就不显示）。
-     */
-    private fun multiplierMap(brmToken: String): Map<String, Double> {
-        if (brmToken.isEmpty()) return emptyMap()
+    /** 倍率表：sigma 模型目录的 `presentation.usageMultiplier`（玻尔 App 显示的倍率）。 */
+    private fun multiplierMapFrom(body: String): Map<String, Double> {
         val out = HashMap<String, Double>()
         runCatching {
-            val r = http.www(BohrConstants.PATH_SIGMA_MODELS, brmToken, "GET")
-            if (!r.isOk) return@runCatching
-            val obj = JsonParser.parseString(r.body).asJsonObject
+            val obj = JsonParser.parseString(body).asJsonObject
             val rows = obj.arrayOrNull("data") ?: return@runCatching
             for (el in rows) {
                 val row = el.takeIf { it.isJsonObject }?.asJsonObject ?: continue
@@ -184,41 +180,32 @@ class BohrProvider(
 
     override fun openChat(account: ProviderAccount, openAiBody: String): ChatCall {
         val parsed = parseOrNull(account) ?: return FailedChatCall(401, "玻尔账号凭证无法解析")
-        if (!parsed.hasKey() && parsed.hasSession()) {
-            // 有登录 token 没 Key：用门户重新取/建一把
-            val fresh = ensureGatewayKey(parsed.brmToken)
-            if (fresh.isNotEmpty()) {
-                val updated = parsed.copy(accessKey = fresh)
-                hooks.onAccountUpdated(account.copySecret(updated))
-                return openChatWithKey(account, updated, openAiBody)
-            }
+        if (!parsed.hasSession()) {
+            return FailedChatCall(401, "玻尔缺少登录态 brmToken：对话改走 Sigma，必须重新网页登录")
         }
-        if (!parsed.hasKey()) {
-            return FailedChatCall(401, "玻尔缺少模型网关 Key，请重新网页登录或粘贴 cpa_ Key")
-        }
-        return openChatWithKey(account, parsed, openAiBody)
+        return openChatSigma(account, parsed, openAiBody)
     }
 
-    private fun openChatWithKey(
+    /**
+     * Sigma 对话（2026-12 新通道）。
+     *
+     * 旧的 `open.bohrium.com` 模型网关 Key 已降级为 `balance_only`（余额 0 → 402），
+     * 现在对话唯一可用路径：`POST .../scix/llm/chat/completions?tag=shrimp-brain-v2`
+     * + `Authorization: Bearer <brmToken>` + 执行上下文头（[BohrSigma.headers]）。
+     *
+     * body 里 `model` 要做一次别名映射（老 id → dsflash-high / dspro-high / …），
+     * 其余字段原样透传给上游（Sigma 是原生 OpenAI 兼容）。
+     */
+    private fun openChatSigma(
         account: ProviderAccount,
         parsed: BohrAccount,
         openAiBody: String,
     ): ChatCall {
-        val model = resolveModel(requestedModelOf(openAiBody))
+        val anchored = BohrSigma.resolveModel(requestedModelOf(openAiBody))
         val streaming = isStreamingBody(openAiBody)
-        var result = http.openChat(parsed.accessKey, openAiBody, streaming)
-
-        // 401：Key 失效 → 用 brmToken 重新取一把 Key 重试一次
-        if (result.status == 401 && parsed.hasSession()) {
-            result.close()
-            val fresh = ensureGatewayKey(parsed.brmToken)
-            if (fresh.isNotEmpty()) {
-                hooks.onAccountUpdated(account.copySecret(parsed.copy(accessKey = fresh)))
-                result = http.openChat(fresh, openAiBody, streaming)
-            } else {
-                return FailedChatCall(401, "玻尔登录态/Key 已失效，需要重新登录")
-            }
-        }
+        val body = withModel(openAiBody, anchored)
+        val acctId = BohrSigma.accountId(parsed.brmToken, parsed.uid)
+        val result = http.sigmaChat(parsed.brmToken, acctId, body, streaming)
 
         if (!result.isOk) {
             val (kind, message) = BohrErrors.classify(result.status, result.errorBody)
@@ -254,13 +241,22 @@ class BohrProvider(
             return StreamingChatCall(200, full) { result.close() }
         }
         val aggregated = try {
-            OpenAiSseAggregator.aggregate(full, model)
+            OpenAiSseAggregator.aggregate(full, anchored)
         } catch (e: Exception) {
             result.close()
             return FailedChatCall(502, "聚合流式响应失败：${e.message}")
         }
         result.close()
         return AggregatedChatCall(200, aggregated)
+    }
+
+    /** 把请求体里的 `model` 替换成 Sigma 目录里的 id（其余字段原样保留）。 */
+    private fun withModel(openAiBody: String, model: String): String {
+        return runCatching {
+            val obj = JsonParser.parseString(openAiBody).asJsonObject
+            obj.addProperty("model", model)
+            obj.toString()
+        }.getOrDefault(openAiBody)
     }
 
     override fun classify(status: Int, body: String): UpstreamError {
@@ -519,75 +515,13 @@ class BohrProvider(
 
     // ------------------------------------------------------------------ 凭证
 
-    private fun ensureGatewayKey(brmToken: String): String {
-        if (brmToken.isEmpty()) return ""
-        return runCatching {
-            // 1) 门户列 Key，找 name=magpie 的；没有就用第一把
-            val list = http.portal(BohrConstants.PATH_KEYS, brmToken, "GET")
-            var keyId = ""
-            if (list.isOk) {
-                val obj = JsonParser.parseString(list.body).asJsonObject
-                val arr = obj.arrayOrNull("data")
-                if (arr != null) {
-                    val ids = ArrayList<Pair<String, String>>()
-                    for (el in arr) {
-                        val k = el.takeIf { it.isJsonObject }?.asJsonObject ?: continue
-                        val id = k.str("id")
-                        if (id.isNotEmpty()) ids.add(id to k.str("name"))
-                    }
-                    keyId = (ids.firstOrNull { it.second == BohrConstants.KEY_NAME } ?: ids.firstOrNull())?.first.orEmpty()
-                }
-            }
-            if (keyId.isNotEmpty()) {
-                val reveal = http.portal("${BohrConstants.PATH_KEYS}/$keyId/reveal", brmToken, "POST", "{}")
-                if (reveal.isOk) {
-                    val key = runCatching {
-                        JsonParser.parseString(reveal.body).asJsonObject.str("key")
-                    }.getOrDefault("")
-                    if (key.isNotEmpty() && http.gateway("/models", key, "GET").isOk) {
-                        return key
-                    }
-                }
-            }
-            // 2) 新建（带 payg_agreements）
-            var agreements = JsonArray()
-            runCatching {
-                val cfg = http.portal(BohrConstants.PATH_PORTAL_CONFIG, brmToken, "GET")
-                if (cfg.isOk) {
-                    val arr = JsonParser.parseString(cfg.body).asJsonObject.arrayOrNull("payg_agreements")
-                    if (arr != null) {
-                        for (el in arr) {
-                            val a = el.takeIf { it.isJsonObject }?.asJsonObject ?: continue
-                            agreements.add(JsonObject().apply {
-                                addProperty("key", a.str("key"))
-                                addProperty("version", a.str("version"))
-                            })
-                        }
-                    }
-                }
-            }
-            val body = JsonObject().apply {
-                addProperty("name", BohrConstants.KEY_NAME)
-                addProperty("payment_method", "photon_only")
-                add("agreements", agreements)
-            }
-            val created = http.portal(BohrConstants.PATH_KEYS, brmToken, "POST", body.toString())
-            if (!created.isOk) return ""
-            val key = runCatching {
-                JsonParser.parseString(created.body).asJsonObject.str("key")
-            }.getOrDefault("")
-            if (key.isEmpty()) "" else key
-        }.getOrDefault("")
-    }
-
     // ------------------------------------------------------------------ 导入 / 建号
 
     /**
-     * 粘贴导入：接受 cpa_ Key、brmToken（JWT）、含 brmToken 的 cookie 串或 JSON。
+     * 粘贴导入：只接受 brmToken（JWT）/ 含 brmToken 的 cookie 串 / 账号 JSON。
      *
-     * 规则：
-     * - 有 brmToken → 门户读账户 + 自动取/建网关 Key；
-     * - 只有 cpa_ Key → 验活后建号（能对话，读不到光子与任务）。
+     * 2026-12 起 `cpa_` 模型网关 Key 已不能对话（平台改成 balance_only），
+     * 所以这里不再支持纯 Key 登录——粘贴 `cpa_` 会明确报错，提示改用网页登录。
      */
     override fun importCredentials(raw: String): ProviderAccount? {
         val text = raw.trim()
@@ -599,27 +533,17 @@ class BohrProvider(
             )
             return acc
         }
-        val key = extractGatewayKey(text)
-        if (key.isNotEmpty()) {
-            if (!http.gateway("/models", key, "GET").isOk) {
-                throw IllegalStateException("模型网关 Key 校验失败（GET /models 没通过）")
-            }
-            val shortId = key.take(12)
-            val acct = BohrAccount(
-                uid = shortId,
-                accessKey = key,
-                brmToken = "",
-                nickname = shortId,
-                createdAtMillis = nowMillis(),
+        if (extractGatewayKey(text).isNotEmpty()) {
+            throw IllegalStateException(
+                "平台已停用 cpa_ 模型网关 Key 对话（降级为只读余额），请改为网页登录拿 brmToken",
             )
-            return ProviderAccount(id, acct.uid, acct.nickname, acct.toSecret())
         }
         throw IllegalStateException(
-            "无法识别凭证：需要 cpa_ 开头的模型网关 Key、brmToken，或含 brmToken 的 cookie",
+            "无法识别凭证：需要 brmToken[JWT] 或含 brmToken 的 cookie 串 / 账号 JSON",
         )
     }
 
-    /** 用 brmToken 建号：门户读账户 → 自动取/建网关 Key。 */
+    /** 用 brmToken 建号：门户校验一遍（拿 uid / 昵称），对话直接走 Sigma。 */
     fun accountOfToken(token: String): ProviderAccount? {
         val r = http.portal(BohrConstants.PATH_OVERVIEW, token, "GET")
         if (!r.isOk) return null
@@ -628,13 +552,9 @@ class BohrProvider(
         val uid = src.str("user_id")
         if (uid.isEmpty()) return null
         val nick = src.str("nickname").ifEmpty { uid }
-        val key = ensureGatewayKey(token)
-        if (key.isEmpty()) {
-            throw IllegalStateException("模型网关 Key 创建/读取失败（门户接口没返回可用 Key）")
-        }
         val acct = BohrAccount(
             uid = uid,
-            accessKey = key,
+            accessKey = "",
             brmToken = token,
             nickname = nick,
             createdAtMillis = nowMillis(),

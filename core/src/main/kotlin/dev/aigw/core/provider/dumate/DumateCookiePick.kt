@@ -35,6 +35,13 @@ object DumateCookiePick {
     /** 设备级 cookie：从任何来源补都能提高风控通过率。 */
     val DEVICE_KEYS = listOf("BAIDUID", "BAIDUID_BFESS", "ppfuid", "PASSID")
 
+    /**
+     * CSRF cookie：`bce-user-info` 的值去掉首尾引号就是 `csrftoken` 头。
+     * 控制台域的 POST（签到 PC 端）少了它一律回「登录凭证已过期」，而 cookie 其实是好的。
+     * 它不属于账号级/设备级名单，但要随 cookie 一起带（见 [pick] 末尾的附加项）。
+     */
+    const val CSRF_COOKIE = "bce-user-info"
+
     /** 每个来源探测时用的 URL；顺序即优先级（与 [DumateLoginWeb.COOKIE_SOURCES] 一致）。 */
     val SOURCES = DumateLoginWeb.COOKIE_SOURCES
 
@@ -93,7 +100,21 @@ object DumateCookiePick {
                 val value = chosen[key] ?: jars.firstNotNullOfOrNull { it[key] } ?: continue
                 put(key, value)
             }
+            // csrftoken 的来源：控制台 POST 少了它一律被拒（登录凭证已过期）
+            val csrf = chosen[CSRF_COOKIE] ?: jars.firstNotNullOfOrNull { it[CSRF_COOKIE] }
+            if (!csrf.isNullOrEmpty()) put(CSRF_COOKIE, csrf)
         }.entries.joinToString("; ") { "${it.key}=${it.value}" }
+    }
+
+    /**
+     * 从 cookie 串里取 `csrftoken` 头的值：`bce-user-info` 去掉首尾引号。
+     *
+     * 拿不到时回空串——调用方会退回用 `bceAccountId`（user/info 的 uid）当 csrf，
+     * 这是 web 端口径的「自救」（参考实现 magpie-dumate-plus 的 fetchUserInfo）。
+     */
+    fun csrfToken(cookie: String): String {
+        val raw = parse(cookie)[CSRF_COOKIE].orEmpty()
+        return raw.trim().trim('"', '\'')
     }
 
     /** 给界面用的诊断文案：每个来源抓到几个字段、缺哪些必需项。 */

@@ -151,7 +151,7 @@ class DumateProviderTest {
     }
 
     @Test
-    fun `积分与签到走网页接口`() {
+    fun `积分与签到走网页接口（双端各领一次）`() {
         val account = importAccount()
         val credit = assertNotNull(provider.creditInfo(account))
         assertTrue(credit.known)
@@ -159,7 +159,82 @@ class DumateProviderTest {
 
         val result = provider.performAction(account, "checkin", com.google.gson.JsonObject())
         assertTrue(result.ok, "签到应成功：${result.message}")
-        assertTrue(result.message.contains("50"), "应报告获得积分，实际：${result.message}")
+        // 双端：web 200 + desktop 300 = 500（2026-12-20 起官方活动）
+        assertTrue(result.message.contains("500"), "应报告两端合计增量，实际：${result.message}")
+        assertEquals(1, upstream.webBonusCalls, "网页端应领一次")
+        assertEquals(1, upstream.desktopBonusCalls, "客户端应领一次")
+    }
+
+    @Test
+    fun `客户端那一半带版本头与 csrftoken，网页端不带`() {
+        val account = importAccount("BDUSS=abc; bce-user-info=\"csrf-xyz\"; STOKEN=def")
+        val result = provider.performAction(account, "checkin", com.google.gson.JsonObject())
+        assertTrue(result.ok, result.message)
+
+        val web = upstream.lastBonusHeaders
+        assertEquals("web", web["x-dumate-client-type"], "网页端应带 web 头")
+        assertEquals(null, web["dumate-version"], "网页端不该带桌面版本头")
+
+        val desk = upstream.lastDesktopBonusHeaders
+        assertEquals("desktop", desk["x-dumate-client-type"], "客户端应带 desktop 头")
+        assertEquals(DumateConstants.CLIENT_VERSION, desk["dumate-version"], "客户端必须带 dumate-version 过版本闸门")
+        assertEquals(DumateConstants.CLIENT_CHANNEL, desk["x-dumate-channel"], "客户端应带渠道号")
+        assertEquals("csrf-xyz", desk["csrftoken"], "csrftoken 取自 bce-user-info（去掉引号）")
+        assertEquals("XMLHttpRequest", desk["x-requested-with"], "控制台 POST 要 XHR 头过 CSRF")
+    }
+
+    @Test
+    fun `cookie 里没有 bce-user-info 时用 bceAccountId 当 csrftoken`() {
+        val account = importAccount()
+        val result = provider.performAction(account, "checkin", com.google.gson.JsonObject())
+        assertTrue(result.ok, result.message)
+        assertEquals("acc-123", upstream.lastDesktopBonusHeaders["csrftoken"], "自救：csrftoken 退回 user/info 的 bceAccountId")
+    }
+
+    @Test
+    fun `两端都已领时判成功而不是失败`() {
+        upstream.hasIssuedWeb = true
+        upstream.hasIssuedDesktop = true
+        val account = importAccount()
+        val result = provider.performAction(account, "checkin", com.google.gson.JsonObject())
+        assertTrue(result.ok, result.message)
+        assertEquals(0, upstream.webBonusCalls, "已领的端不该再 POST")
+        assertEquals(0, upstream.desktopBonusCalls, "已领的端不该再 POST")
+        assertTrue(result.message.contains("已签到"), result.message)
+    }
+
+    @Test
+    fun `只领了网页端时只补领客户端那一半`() {
+        upstream.hasIssuedWeb = true
+        val account = importAccount()
+        val result = provider.performAction(account, "checkin", com.google.gson.JsonObject())
+        assertTrue(result.ok, result.message)
+        assertEquals(0, upstream.webBonusCalls, "网页端已领，不该再发")
+        assertEquals(1, upstream.desktopBonusCalls, "客户端那一半应补领")
+        assertTrue(result.message.contains("300"), "应报告客户端那一半的增量，实际：${result.message}")
+    }
+
+    @Test
+    fun `客户端回 410105 版本闸门时把上游原话报出来`() {
+        upstream.desktopBonusStatus = 200
+        upstream.desktopBonusBody = """{"code":410105,"success":false,"message":"您当前版本无法参加此活动，请更新成最新版本"}"""
+        val account = importAccount()
+        val result = provider.performAction(account, "checkin", com.google.gson.JsonObject())
+        // web 端领到了，所以整体仍算成功，但客户端那条失败原因要在日志里可见
+        assertTrue(result.ok, result.message)
+        assertTrue(result.message.contains("200"), "网页端那 200 分仍应记成功：${result.message}")
+    }
+
+    @Test
+    fun `两端都失败时报出业务码文案`() {
+        upstream.bonusStatus = 200
+        upstream.bonusBody = """{"code":410105,"success":false,"message":"您当前版本无法参加此活动，请更新成最新版本"}"""
+        upstream.desktopBonusStatus = 200
+        upstream.desktopBonusBody = """{"code":410105,"success":false,"message":"您当前版本无法参加此活动，请更新成最新版本"}"""
+        val account = importAccount()
+        val result = provider.performAction(account, "checkin", com.google.gson.JsonObject())
+        assertTrue(!result.ok, "两端都失败时应报失败：${result.message}")
+        assertTrue(result.message.contains("410105") || result.message.contains("版本"), result.message)
     }
 
     @Test

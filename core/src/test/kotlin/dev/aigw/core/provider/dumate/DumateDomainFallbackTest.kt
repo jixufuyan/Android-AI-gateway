@@ -65,7 +65,6 @@ class DumateDomainFallbackTest {
         val live = FakeDumateUpstream().start()
         dead.bonusStatus = 403
         dead.bonusBody = """{"error":"forbidden"}"""
-        live.bonusBody = """{"code":0,"result":{"points":500}}"""
         try {
             val provider = DumateProvider(
                 hooks = ProviderHooks(),
@@ -78,7 +77,9 @@ class DumateDomainFallbackTest {
                 account(), dev.aigw.core.provider.ACTION_CHECKIN, com.google.gson.JsonObject(),
             )
             assertTrue(result.ok, result.message)
-            assertTrue(result.message.contains("500"), result.message)
+            // 旧域 web 端被 BFE 拦 → 换新域领到；客户端那一半打 console（单测里 = 主域）
+            assertTrue(result.message.contains("网页端"), result.message)
+            assertEquals(1, live.webBonusCalls, "换域后新域 web 端应被领一次")
         } finally {
             dead.stop()
             live.stop()
@@ -88,8 +89,8 @@ class DumateDomainFallbackTest {
     @Test
     fun `重复签到回已领取文案判成功而不是失败`() {
         val upstream = FakeDumateUpstream().start()
-        upstream.bonusStatus = 400
-        upstream.bonusBody = """{"code":5001,"message":"今日已领取"}"""
+        upstream.hasIssuedWeb = true
+        upstream.hasIssuedDesktop = true
         try {
             val provider = DumateProvider(
                 hooks = ProviderHooks(),

@@ -35,13 +35,16 @@ import dev.aigw.core.provider.bohr.BohrProvider
  * 玻尔·科学空间界面。
  *
  * 登录主路径是应用内网页登录（BohrLoginScreen）：点按钮在应用里打开玻尔登录页，
- * 登录成功后自动拿 brmToken 并到门户取/建 cpa_ Key。备用路径「粘贴 Key / Token」。
+ * 登录成功后自动拿 brmToken。备用路径「粘贴 Token」。
+ *
+ * 2026-12 起对话改走 Sigma LLM（Bearer brmToken + 客户端执行上下文头），
+ * `cpa_` 模型网关 Key 已降级为 balance_only，不再用于对话。
  */
 object BohrUi : ProviderUi {
 
     override val id: String = BohrProvider.ID
 
-    override fun description(): String = "网页登录 / 粘贴 Key，OpenAI 兼容网关，光子=额度"
+    override fun description(): String = "网页登录 / 粘贴 Token，Sigma LLM 通道，光子=额度"
 
     @Composable
     override fun Icon(modifier: Modifier) {
@@ -63,7 +66,7 @@ object BohrUi : ProviderUi {
                 SectionLabel("登录")
                 Text(
                     text = "点下面的按钮在应用内打开玻尔登录页（手机号/微信/邮箱均可），" +
-                        "登录后自动拿登录态并创建/复用模型网关 Key，不需要手动抄。",
+                        "登录后自动拿登录态（brmToken），对话就走 Sigma 通道，不需要手动抄。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -79,8 +82,8 @@ object BohrUi : ProviderUi {
                 ) { expanded = !expanded }
                 if (expanded) {
                     Text(
-                        text = "可粘贴：模型网关 Key（cpa_ 开头，只够对话）或登录 token（brmToken，JWT 或 cookie 串，" +
-                            "能读光子与做任务）。\n有 brmToken 时会自动到门户取/建 cpa_ Key。",
+                        text = "可粘贴：登录 token（brmToken，JWT 或含 brmToken 的 cookie 串 / 账号 JSON），" +
+                            "能读光子与做任务，也是对话凭证。\n平台已停用 cpa_ 模型网关 Key 对话，粘贴 cpa_ 会报错。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -90,7 +93,7 @@ object BohrUi : ProviderUi {
                         modifier = Modifier.fillMaxWidth(),
                         minLines = 3,
                         maxLines = 8,
-                        label = { Text("cpa_ Key 或 brmToken / cookie") },
+                        label = { Text("brmToken / cookie / 账号 JSON") },
                     )
                     val clipboard = LocalClipboardManager.current
                     OutlineActionButton("从剪贴板读取") {

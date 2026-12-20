@@ -50,19 +50,53 @@ internal object DumateConstants {
     /** 每日签到。 */
     const val PATH_LOGIN_BONUS = "/api/dumate/points/loginBonus"
 
-    /** 签到状态。 */
-    /**
-     * 签到状态查询（实测 2026-11-15 可用，200）。
+    /** 签到状态查询（实测 2026-11-15 可用，200）。
      *
      * 返回 `result.{totalTimes, totalPoints, hasIssued, signInDays[]}`——
      * 「今天签没签」看 `hasIssued`，签到发多少分看 `totalPoints`。
      * 注意 `loginBonus/info`、`loginbonusinfo`、`signin/info` 这几个拼法都是 404。
+     *
+     * 2026-12-20 起 `hasIssued` 是**按端**记的（web/desktop 各查一次、各领一次），
+     * `signInDays` / `totalPoints` 是账户共享的。
      */
     const val PATH_LOGIN_BONUS_INFO = "/api/dumate/points/loginBonusInfo"
+
+    /** 双端签到的两个端：web（dumate.baidu.com，200 分）+ desktop（console，300 分）。 */
+    const val END_WEB = "web"
+    const val END_DESKTOP = "desktop"
 
     /** 网页端请求必须带这个头，缺了会被当成非浏览器来源拒绝。 */
     const val CLIENT_TYPE_HEADER = "X-Dumate-Client-Type"
     const val CLIENT_TYPE_WEB = "web"
+    const val CLIENT_TYPE_DESKTOP = "desktop"
+
+    /**
+     * BCE 控制台域：**客户端（PC 端）那一半签到**打的是它。
+     *
+     * 2026-12-20 起官方签到活动改成「双端领」：网页端（dumate.baidu.com，client-type=web）
+     * 200 分 + 客户端（console.bce.baidu.com，client-type=desktop）300 分 = 500 分/天。
+     * 服务端按 `X-Dumate-Client-Type` 区分端，`loginBonusInfo.hasIssued` 也是**按端**记的。
+     * 只打 web 端那一发时，PC 端那条活动会回业务码 410105
+     * 「您当前版本无法参加此活动，请更新成最新版本」。
+     */
+    const val CONSOLE_BASE = "https://console.bce.baidu.com"
+
+    /** 客户端版本号 / 渠道 / 设备号：PC 端那一发必须带，缺了会被活动版本闸门挡（410105）。 */
+    const val CLIENT_VERSION = "1.0.103"
+    const val CLIENT_CHANNEL = "1064598n"
+    const val VERSION_HEADER = "dumate-version"
+    const val CHANNEL_HEADER = "X-Dumate-Channel"
+    const val DEVICE_ID_HEADER = "X-Dumate-Device-Id"
+    const val CSRF_HEADER = "csrftoken"
+    const val XRW_HEADER = "X-Requested-With"
+
+    /** PC 端 UA（官方桌面客户端串，Electron 外壳）。 */
+    const val DESKTOP_USER_AGENT =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) " +
+            "DuMate/$CLIENT_VERSION Chrome/150.0.7871.114 Electron/43.1.1 Safari/537.36"
+
+    /** 业务码：活动要求新版客户端（410105「您当前版本无法参加此活动，请更新成最新版本」）。 */
+    const val CODE_ACTIVITY_VERSION = 410105L
 
     /** 账号域标记：网页链路固定 `global`。 */
     const val ACCOUNT_ID_HEADER = "X-Dumate-Account-Id"

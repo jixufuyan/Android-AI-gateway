@@ -24,9 +24,18 @@ package dev.aigw.core.provider.bohr
  */
 internal object BohrConstants {
 
+    /**
+     * 2026-12 起对话**不再**走 open.bohrium.com 的模型网关（`cpa_` Key 被降级成
+     * `balance_only`，余额 0 直接 402）；统一改成 Sigma LLM 原生通道，
+     * 认证是 **brmToken**（Bearer），并强制带客户端执行上下文头（见 [BohrSigma]）。
+     */
     const val GATEWAY_BASE = "https://open.bohrium.com/openapi/model-gateway/v1"
+
+    /** Sigma LLM：模型目录 + 对话（唯一可用通道）。 */
+    const val SIGMA_LLM_BASE = "https://www.bohrium.com/bohrapi/v1/sigma-search/api/v1/scix/llm"
+    const val SIGMA_TAG = "shrimp-brain-v2"
     const val PORTAL_BASE = "https://token.bohrium.com"
-    const val PLATFORM_BASE = "https://platform-gateway.dp.tech"
+    const val PLATFORM_BASE = "https://www.bohrium.com"
     const val CLUB_BASE = "https://club.bohrium.com"
     const val SB_CLOUD = "https://sb-cloud.dp.tech"
     const val WEBSITE = "https://www.bohrium.com"
@@ -118,5 +127,5 @@ internal object BohrConstants {
             "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
     /** 默认模型（会话里不给 model 时用网关能识别的第一个条目）。 */
-    const val FALLBACK_MODEL = "deepseek-v4.1-flash"
+    const val FALLBACK_MODEL = "dsflash-high"
 }
