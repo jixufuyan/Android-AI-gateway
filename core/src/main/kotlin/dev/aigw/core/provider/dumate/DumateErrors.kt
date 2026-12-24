@@ -80,18 +80,50 @@ internal object DumateErrors {
         if (body.isEmpty()) return ""
         val obj = runCatching { JsonParser.parseString(body).asJsonObject }.getOrNull()
             ?: return body.trim().take(200)
-        for (key in listOf("message", "msg", "error_message", "error")) {
-            val value = obj.str(key)
-            if (value.isNotEmpty()) return value
-        }
+        val fromTop = messageField(obj)
+        if (fromTop.isNotEmpty()) return fromTop
         for (wrapper in listOf("result", "data")) {
             val inner = obj.objOrNull(wrapper) ?: continue
-            for (key in listOf("message", "msg", "error_message")) {
-                val value = inner.str(key)
-                if (value.isNotEmpty()) return value
+            val value = messageField(inner)
+            if (value.isNotEmpty()) return value
+        }
+        return ""
+    }
+
+    /**
+     * 取 message 字段。**两层信封都可能**：
+     * - 字符串：`"message":"您当前版本无法参加此活动"`；
+     * - 对象：`"message":{"global":"登录凭证已过期，请重新登录"}`（控制台域就长这样，
+     *   之前直接 `str("message")` 取不到 → 文案全落空）。
+     */
+    private fun messageField(obj: com.google.gson.JsonObject): String {
+        for (key in listOf("message", "msg", "error_message", "error")) {
+            val element = obj.get(key) ?: continue
+            if (element.isJsonObject) {
+                val nested = element.asJsonObject
+                for (innerKey in listOf("global", "message", "msg")) {
+                    val v = nested.str(innerKey)
+                    if (v.isNotEmpty()) return v
+                }
+                // 兜底：对象里的第一个字符串值
+                val first = nested.entrySet().firstOrNull { it.value.isJsonPrimitive }?.value?.let {
+                    runCatching { it.asString }.getOrNull().orEmpty()
+                }.orEmpty()
+                if (first.isNotEmpty()) return first
+            } else if (element.isJsonPrimitive) {
+                val v = obj.str(key)
+                if (v.isNotEmpty()) return v
             }
         }
         return ""
+    }
+
+    /** 信封里的 `success` 字段是否为明确的 false（`{"success":false,...}` 就是失败，哪怕没有 code）。 */
+    fun isExplicitFailure(body: String): Boolean {
+        val obj = runCatching { JsonParser.parseString(body).asJsonObject }.getOrNull() ?: return false
+        val raw = obj.get("success") ?: return false
+        if (!raw.isJsonPrimitive) return false
+        return runCatching { raw.asBoolean }.getOrDefault(false).not()
     }
 
     /** 上游 HTTP 状态码 → 对外的 HTTP 状态码（业务码优先于状态码）。 */

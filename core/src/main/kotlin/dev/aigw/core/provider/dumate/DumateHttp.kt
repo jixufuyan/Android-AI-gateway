@@ -85,7 +85,8 @@ internal class DumateHttp(private val endpoints: DumateEndpoints = DumateEndpoin
         deviceId: String,
     ): Map<String, String> = buildMap {
         val base = endpoints.consoleBase
-        put("Cookie", cookie)
+        // 2026-12-22 起上游对 cookie 头的拼法敏感：含 : | ; = 空白的值要用双引号包住
+        put("Cookie", DumateCookiePick.formatHeader(cookie))
         put("Accept", "application/json, text/plain, */*")
         put("Accept-Language", "zh-CN,zh;q=0.9")
         put(DumateConstants.CLIENT_TYPE_HEADER, DumateConstants.CLIENT_TYPE_DESKTOP)
@@ -99,6 +100,92 @@ internal class DumateHttp(private val endpoints: DumateEndpoints = DumateEndpoin
         if (json) {
             put("Content-Type", "application/json")
             put(DumateConstants.XRW_HEADER, "XMLHttpRequest")
+        }
+    }
+
+    /**
+     * 签到写接口（`POST loginBonus`）的**桌面活动形状头**。
+     *
+     * 2026-12-22 真机 A/B（dumate2api issue #30）定案：网页形状（`client-type: web` +
+     * Chrome UA）打 `dumate.baidu.com` 的 `POST loginBonus` 一律 410105
+     * 「您当前版本无法参加此活动」；**换整套桌面形状头**（本函数：desktop 版头里的
+     * client-type / dumate-version / 桌面 UA / X-Requested-With / csrftoken /
+     * X-Dumate-Device-Id）后同一请求成功（+500 分）。**单加任一项都不够，必须成套**。
+     *
+     * 只给签到写接口用：只读端点（loginBonusInfo / tasks / draw 状态）在 web 头下是 200，
+     * 保持原样不改。
+     */
+    private fun desktopWriteHeaders(
+        cookie: String,
+        csrf: String,
+        deviceId: String,
+        base: String,
+    ): Map<String, String> = buildMap {
+        put("Cookie", DumateCookiePick.formatHeader(cookie))
+        put("Accept", "application/json, text/plain, */*")
+        put("Accept-Language", "zh-CN,zh;q=0.9")
+        put(DumateConstants.CLIENT_TYPE_HEADER, DumateConstants.CLIENT_TYPE_DESKTOP)
+        put(DumateConstants.VERSION_HEADER, DumateConstants.CLIENT_VERSION)
+        put(DumateConstants.CHANNEL_HEADER, DumateConstants.CLIENT_CHANNEL)
+        if (deviceId.isNotEmpty()) put(DumateConstants.DEVICE_ID_HEADER, deviceId)
+        put("Referer", "$base/app")
+        put("Origin", base)
+        put("User-Agent", DumateConstants.DESKTOP_USER_AGENT)
+        if (csrf.isNotEmpty()) put(DumateConstants.CSRF_HEADER, csrf)
+        put("Content-Type", "application/json")
+        put(DumateConstants.XRW_HEADER, "XMLHttpRequest")
+    }
+
+    /**
+     * 用桌面活动形状头打**网页域**的签到写接口（`POST loginBonus`）。
+     *
+     * 双域兜底照旧（`shouldFallback` 同口径：网络失败 / 403 / 404 / 200 空体 → 换旧域补一发），
+     * 只有「请求根本没被业务处理」才补，不会把一次真签到打成两次。
+     */
+    fun webActivityJson(
+        path: String,
+        cookie: String,
+        csrf: String,
+        deviceId: String,
+        body: String,
+        readTimeoutMs: Int = DumateConstants.WEB_READ_TIMEOUT_MS,
+    ): DumateJsonResult {
+        val primary = webActivityOn(endpoints.webBase, path, cookie, csrf, deviceId, body, readTimeoutMs)
+        val status = primary.second
+        val r = primary.first
+        val worth = status == 0 || status == 403 || status == 404 || (r.isOk && r.body.isBlank())
+        if (!worth || endpoints.webBaseAlt.isEmpty() || endpoints.webBaseAlt == endpoints.webBase) return r
+        return webActivityOn(endpoints.webBaseAlt, path, cookie, csrf, deviceId, body, readTimeoutMs).first
+    }
+
+    private fun webActivityOn(
+        base: String,
+        path: String,
+        cookie: String,
+        csrf: String,
+        deviceId: String,
+        body: String,
+        readTimeoutMs: Int,
+    ): Pair<DumateJsonResult, Int> {
+        val conn = try {
+            HttpSupport.open(
+                url = base + path,
+                method = "POST",
+                headers = desktopWriteHeaders(cookie, csrf, deviceId, base),
+                body = body,
+                connectTimeoutMs = DumateConstants.CONNECT_TIMEOUT_MS,
+                readTimeoutMs = readTimeoutMs,
+            )
+        } catch (e: Exception) {
+            return DumateJsonResult(0, e.message.orEmpty()) to 0
+        }
+        return try {
+            val st = conn.responseCode
+            DumateJsonResult(st, HttpSupport.readBody(conn)) to st
+        } catch (e: Exception) {
+            DumateJsonResult(0, e.message.orEmpty()) to 0
+        } finally {
+            runCatching { conn.disconnect() }
         }
     }
 

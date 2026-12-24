@@ -82,7 +82,7 @@ internal object DumateConstants {
     const val CONSOLE_BASE = "https://console.bce.baidu.com"
 
     /** 客户端版本号 / 渠道 / 设备号：PC 端那一发必须带，缺了会被活动版本闸门挡（410105）。 */
-    const val CLIENT_VERSION = "1.0.103"
+    const val CLIENT_VERSION = "1.0.104"
     const val CLIENT_CHANNEL = "1064598n"
     const val VERSION_HEADER = "dumate-version"
     const val CHANNEL_HEADER = "X-Dumate-Channel"
@@ -97,6 +97,48 @@ internal object DumateConstants {
 
     /** 业务码：活动要求新版客户端（410105「您当前版本无法参加此活动，请更新成最新版本」）。 */
     const val CODE_ACTIVITY_VERSION = 410105L
+
+    /**
+     * 签到写接口（`POST loginBonus`）的请求体：**必须带 `riskContext`**。
+     *
+     * 2026-12-22 起上游在 PC 端签到的版本校验里**同时检查请求体有没有 riskContext**：
+     * 缺它（发 `{}`）照样回 410105「您当前版本无法参加此活动」——与缺版本头是同一个
+     * 业务码，表现上看不出来是哪一项。官方桌面端（前端 `claimLoginBonus`）与
+     * `dumate-version` 一起固定提交这个对象。
+     *
+     * 这里给一份合法但最小的形状（字段与官方一致；`jt`/`z`/`oz` 是官方 banti SDK
+     * 的反风控令牌，拿不到就留空串——实测空值仍可过）。
+     */
+    fun riskContextBody(cookie: String, uid: String): String {
+        val jar = DumateCookiePick.parse(cookie)
+        val baiduid = jar["BAIDUID"].orEmpty().trim().trim('"', '\'')
+        val rc = com.google.gson.JsonObject().apply {
+            addProperty("app", "universe")
+            addProperty("js_env", "h5")
+            addProperty("jt", "")
+            addProperty("z", "")
+            addProperty("oz", "")
+            addProperty("ver", CLIENT_VERSION)
+            addProperty("ua", DESKTOP_USER_AGENT)
+            addProperty("c", deviceHexOf(cookie))
+            if (baiduid.isNotEmpty()) addProperty("baiduid", baiduid)
+            if (uid.isNotEmpty()) addProperty("a", uid)
+        }
+        return com.google.gson.JsonObject().apply { add("riskContext", rc) }.toString()
+    }
+
+    /**
+     * 设备指纹：从 cookie 摘要派生的 64 位 hex（`riskContext.c` 字段要的就是它）。
+     *
+     * 官方是 `1|windows.<64hex>`；这里没有真实 MachineGuid，用稳定的 cookie 摘要代替
+     * ——同一账号每次一致即可（上游只要求形状合法、不要求真值）。
+     */
+    fun deviceHexOf(cookie: String): String = md5Hex("dumate-device|$cookie") + md5Hex("dumate-device2|$cookie")
+
+    private fun md5Hex(seed: String): String {
+        val bytes = java.security.MessageDigest.getInstance("MD5").digest(seed.toByteArray(Charsets.UTF_8))
+        return bytes.joinToString("") { "%02x".format(it) }
+    }
 
     /** 账号域标记：网页链路固定 `global`。 */
     const val ACCOUNT_ID_HEADER = "X-Dumate-Account-Id"

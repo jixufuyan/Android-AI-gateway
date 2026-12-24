@@ -132,4 +132,45 @@ object DumateCookiePick {
         }
         return parts.joinToString("；")
     }
+
+    /**
+     * 把 cookie 串规范化成**官方桌面端 `buildCookieHeader` 的形状**。
+     *
+     * 2026-12-22 之后控制台 POST（签到写接口）对 cookie 头的拼法也敏感：
+     * 官方（`utils/cookie.js`）的规则是「值剥掉首尾引号；**含 `:` / `|` / `;` / `=` /
+     * 空白的值要重新用双引号包起来**」，`name=value` 用 `; ` 连接。
+     * 我们的 cookie 是 WebView 采集来的裸值（`bce-user-info` 常含 `:` 或 `|`），
+     * 不加引号送出去会被判成「登录凭证已过期」（那条错误其实是 CSRF 头对不上）。
+     *
+     * `bce-user-info` 的 `csrftoken` 头取值仍是**去引号后的原文**，不受这里影响。
+     */
+    fun formatHeader(cookie: String): String {
+        val jar = parse(cookie)
+        if (jar.isEmpty()) return cookie
+        return jar.entries.joinToString("; ") { (name, raw) ->
+            val value = raw.trim().trim('"', '\'')
+            val needsQuote = value.any { it == ':' || it == '|' || it == ';' || it == '=' || it.isWhitespace() }
+            val encoded = when {
+                !needsQuote -> value
+                !value.contains('"') -> "\"$value\""
+                !value.contains('\'') -> "'$value'"
+                else -> value
+            }
+            "$name=$encoded"
+        }
+    }
+
+    /**
+     * 从 cookie 串里取 csrftoken 值（去首尾引号），**兜底时从 `bce-login-accountid` 取**。
+     *
+     * 参考实现（CreditDaddy）实测：部分会话（扫码/本机导入）根本没下发 `bce-user-info`，
+     * 而它的值就等于 `bce-login-accountid`（= user/info 的 `bceAccountId`）。
+     * 这里把这条兜底也放进 csrf 取值链：`bce-user-info` → `bce-login-accountid` → 空。
+     */
+    fun csrfTokenOrAccountId(cookie: String): String {
+        val jar = parse(cookie)
+        val direct = jar[CSRF_COOKIE].orEmpty().trim().trim('"', '\'')
+        if (direct.isNotEmpty()) return direct
+        return jar["bce-login-accountid"].orEmpty().trim().trim('"', '\'')
+    }
 }

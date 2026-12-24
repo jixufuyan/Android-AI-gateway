@@ -61,40 +61,52 @@ class DumateDomainFallbackTest {
 
     @Test
     fun `旧域被 BFE 拦 403 时签到换新域仍能领`() {
-        val dead = FakeDumateUpstream().start()
-        val live = FakeDumateUpstream().start()
+        // 2026-12-22 起 web 端签到写接口也带桌面形状头、并打 console 端 → 两个实例各占一端
+        val shared = SharedPoints()
+        val dead = FakeDumateUpstream(shared, "web").start()
+        val live = FakeDumateUpstream(shared, "web").start()
+        val console = FakeDumateUpstream(shared, "console").start()
         dead.bonusStatus = 403
         dead.bonusBody = """{"error":"forbidden"}"""
         try {
             val provider = DumateProvider(
                 hooks = ProviderHooks(),
                 endpoints = DumateEndpoints(
-                    webBase = dead.endpoints.webBase,
-                    webBaseAlt = live.endpoints.webBase,
+                    webBase = dead.url,
+                    webBaseAlt = live.url,
+                    consoleBase = console.url,
                 ),
             )
             val result = provider.performAction(
                 account(), dev.aigw.core.provider.ACTION_CHECKIN, com.google.gson.JsonObject(),
             )
             assertTrue(result.ok, result.message)
-            // 旧域 web 端被 BFE 拦 → 换新域领到；客户端那一半打 console（单测里 = 主域）
-            assertTrue(result.message.contains("网页端"), result.message)
+            // 旧域 web 端被 BFE 拦 → 换新域领到（旧域那发被挡，新域那发成功）
             assertEquals(1, live.webBonusCalls, "换域后新域 web 端应被领一次")
+            assertEquals(1, console.desktopBonusCalls, "客户端那一半应照常领")
+            assertTrue(result.message.contains("500"), result.message)
         } finally {
             dead.stop()
             live.stop()
+            console.stop()
         }
     }
 
     @Test
     fun `重复签到回已领取文案判成功而不是失败`() {
-        val upstream = FakeDumateUpstream().start()
-        upstream.hasIssuedWeb = true
-        upstream.hasIssuedDesktop = true
+        val shared = SharedPoints()
+        val web = FakeDumateUpstream(shared, "web").start()
+        val console = FakeDumateUpstream(shared, "console").start()
+        web.hasIssuedWeb = true
+        console.hasIssuedDesktop = true
         try {
             val provider = DumateProvider(
                 hooks = ProviderHooks(),
-                endpoints = upstream.endpoints,
+                endpoints = DumateEndpoints(
+                    webBase = web.url,
+                    webBaseAlt = web.url,
+                    consoleBase = console.url,
+                ),
             )
             val result = provider.performAction(
                 account(), dev.aigw.core.provider.ACTION_CHECKIN, com.google.gson.JsonObject(),
@@ -102,7 +114,8 @@ class DumateDomainFallbackTest {
             assertTrue(result.ok, result.message)
             assertTrue(result.message.contains("已签到") || result.message.contains("已领取"), result.message)
         } finally {
-            upstream.stop()
+            web.stop()
+            console.stop()
         }
     }
 }

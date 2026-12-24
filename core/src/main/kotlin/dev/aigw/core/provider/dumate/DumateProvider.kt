@@ -346,9 +346,14 @@ class DumateProvider(
      */
     private fun checkin(account: ProviderAccount): ProviderActionResult {
         val parsed = parseOrNull(account) ?: return ProviderActionResult.failure("账号凭证无法解析")
-        val csrf = DumateCookiePick.csrfToken(parsed.cookie).ifEmpty { userInfoUid(parsed.cookie) }
+        // csrf 取值链：bce-user-info → bce-login-accountid → user/info 的 bceAccountId。
+        // 少了它控制台 POST 一律回「登录凭证已过期」（那条错误其实是 CSRF 头不对）。
+        val csrf = DumateCookiePick.csrfTokenOrAccountId(parsed.cookie)
+            .ifEmpty { userInfoUid(parsed.cookie) }
         val deviceId = deviceIdOf(parsed.cookie)
-        hooks.onLog("搭子签到：双端领取（web 200 + desktop 300），csrf=${csrf.length} 位")
+        val uid = account.uid.ifEmpty { userInfoUid(parsed.cookie) }
+        val riskBody = DumateConstants.riskContextBody(parsed.cookie, uid)
+        hooks.onLog("搭子签到：双端领取（web 200 + desktop 300），csrf=${csrf.length} 位，请求体带 riskContext")
 
         val webBefore = loginBonusInfo(parsed.cookie, DumateConstants.END_WEB)
         val desktopBefore = loginBonusInfo(parsed.cookie, DumateConstants.END_DESKTOP)
@@ -374,7 +379,8 @@ class DumateProvider(
                 skipped += label
                 continue
             }
-            val res = postLoginBonus(parsed.cookie, csrf, deviceId, end)
+            // 2026-12-22 起 POST loginBonus 的请求体必须带 riskContext（否则照样 410105）
+            val res = postLoginBonus(parsed.cookie, csrf, deviceId, end, riskBody)
             hooks.onLog("搭子签到[$label]（HTTP ${res.status}）：${res.body.take(400)}")
             val outcome = interpretClaim(res)
             if (outcome.ok) {
@@ -402,6 +408,8 @@ class DumateProvider(
                 if (skipped.isNotEmpty()) append("（${skipped.joinToString("+")}今日已领）")
                 append(" 签到成功")
                 if (delta > java.math.BigDecimal.ZERO) append("，获得 ${DumateCredits.format(delta)} 积分")
+                // 另一端失败了也要把原因带出来（否则用户看不到为什么只有一半）
+                if (errors.isNotEmpty()) append("；").append(errors.joinToString("；"))
             }
             return ProviderActionResult.success(detail)
         }
@@ -448,7 +456,13 @@ class DumateProvider(
     }
 
     /** 单端领取 POST。web 走 dumate.baidu.com，desktop 走 console（带 csrftoken + 版本头）。 */
-    private fun postLoginBonus(cookie: String, csrf: String, deviceId: String, end: String): DumateJsonResult =
+    private fun postLoginBonus(
+        cookie: String,
+        csrf: String,
+        deviceId: String,
+        end: String,
+        riskBody: String,
+    ): DumateJsonResult =
         if (end == DumateConstants.END_DESKTOP) {
             http.consoleJson(
                 DumateConstants.PATH_LOGIN_BONUS,
@@ -456,10 +470,18 @@ class DumateProvider(
                 cookie,
                 csrf,
                 deviceId,
-                body = "{}",
+                body = riskBody,
             )
         } else {
-            http.webJson(DumateConstants.PATH_LOGIN_BONUS, "POST", cookie, body = "{}")
+            // 网页域那一发也走桌面活动形状头（只加只读端点不改）：
+            // 2026-12-22 起 web 头打 loginBonus 一律 410105，必须整套 desktop 头
+            http.webActivityJson(
+                DumateConstants.PATH_LOGIN_BONUS,
+                cookie,
+                csrf,
+                deviceId,
+                riskBody,
+            )
         }
 
     /** 一次领取 POST 的判读。 */
@@ -496,6 +518,17 @@ class DumateProvider(
             )
         }
         if (isAlreadyIssued(res.body)) return ClaimOutcome(ok = false, already = true)
+        // `{"success":false,"message":{"global":"登录凭证已过期，请重新登录"}}`：
+        // 没有 code、HTTP 200 —— 旧实现会当成功（白高兴一场）。这是 CSRF/cookie 拼法
+        // 被拒的形态（控制台域常见），按失败报出来。
+        if (DumateErrors.isExplicitFailure(res.body)) {
+            val msg = DumateErrors.messageOf(res.body).ifEmpty { "签到被上游拒绝（success=false）" }
+            return ClaimOutcome(
+                ok = false,
+                sessionDead = msg.contains("登录"),
+                message = msg,
+            )
+        }
         return ClaimOutcome(ok = true)
     }
 
@@ -507,16 +540,14 @@ class DumateProvider(
         return payload.firstString("bceAccountId", "uid", "userId", "user_id")
     }
 
-    /** 稳定的设备号：从 cookie 摘要派生（每次请求一致，不随机会话）。 */
-    private fun deviceIdOf(cookie: String): String = "1|web." + stableUuid(cookie)
-
-    private fun stableUuid(seed: String): String {
-        val bytes = java.security.MessageDigest.getInstance("MD5")
-            .digest(seed.toByteArray(Charsets.UTF_8))
-        val hex = bytes.joinToString("") { "%02x".format(it) }
-        return listOf(hex.substring(0, 8), hex.substring(8, 12), hex.substring(12, 16), hex.substring(16, 20), hex.substring(20, 32))
-            .joinToString("-")
-    }
+    /**
+     * 稳定的设备号：`1|windows.<64hex>`（官方形状，官方从 MachineGuid 派生，这里用
+     * cookie 摘要代替——同一账号每次一致即可）。
+     *
+     * 注意不是原来的 `1|web.<uuid>`：控制台（desktop）那一端的活动校验会看设备号形状，
+     * 参考实现（CheckinBox / dumate2api）都是 `1|windows.<64hex>`。
+     */
+    private fun deviceIdOf(cookie: String): String = "1|windows." + DumateConstants.deviceHexOf(cookie)
 
     /** 「今天已经发过了」的两种上游表达：结果位 `hasIssued` / 文案。 */
     private fun isAlreadyIssued(body: String): Boolean {

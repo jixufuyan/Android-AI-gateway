@@ -15,7 +15,22 @@ import java.net.InetSocketAddress
  * `totalPoints` 共享；web 端 POST 领 200 分，desktop 端领 300 分。
  * 这个假上游同时也是 console 域（自定义 webBase 时 consoleBase 与它相同）。
  */
-internal class FakeDumateUpstream {
+/** 多实例共享的总积分盒（真实上游 totalPoints 是账户共享的）。 */
+internal class SharedPoints(initial: String = "1000.00") {
+    @Volatile var value: String = initial
+}
+
+internal class FakeDumateUpstream(
+    /** 两个端共享的总积分（真实上游 `totalPoints` 是账户共享的）。 */
+    val shared: SharedPoints = SharedPoints(),
+    /**
+     * 这个假上游扮演哪个端：`web` / `console` / `both`。
+     *
+     * 2026-12-22 起签到写接口**两端都用桌面形状头**（client-type=desktop），
+     * 不能再靠头区分端了；单测里改成「两个实例各扮演一端」。
+     */
+    private val role: String = "both",
+) {
 
     /** token 接口的行为。 */
     @Volatile var tokenStatus: Int = 200
@@ -57,7 +72,26 @@ internal class FakeDumateUpstream {
     @Volatile var hasIssuedDesktop: Boolean = false
 
     /** 账户共享的总积分（带两位小数的字符串，与真实上游一致）。 */
-    @Volatile var totalPoints: String = "1000.00"
+    var totalPoints: String
+        get() = shared.value
+        set(value) {
+            shared.value = value
+        }
+
+    /** 本实例的 base URL（两个实例拼一套 `DumateEndpoints` 时用）。 */
+    val url: String
+        get() {
+            val port = server?.address?.port ?: error("上游未启动")
+            return "http://127.0.0.1:$port"
+        }
+
+    /** 和另一个实例（扮演 console 端）拼一套端点。 */
+    fun endpointsWith(other: FakeDumateUpstream): DumateEndpoints = DumateEndpoints(
+        webBase = url,
+        webBaseAlt = url,
+        consoleBase = other.url,
+        gatewayBase = "$url/gateway/apis/v1",
+    )
 
     /** 记录最近一次请求的头，供断言「双端头有没有带对」。 */
     @Volatile var lastChatHeaders: Map<String, String> = emptyMap()
@@ -65,6 +99,8 @@ internal class FakeDumateUpstream {
     @Volatile var lastDesktopBonusHeaders: Map<String, String> = emptyMap()
     @Volatile var lastWebInfoHeaders: Map<String, String> = emptyMap()
     @Volatile var lastDesktopInfoHeaders: Map<String, String> = emptyMap()
+    @Volatile var lastBonusBody: String = ""
+    @Volatile var lastDesktopBonusBody: String = ""
 
     /** web / desktop 两端 POST 各被调用了几次。 */
     @Volatile var webBonusCalls: Int = 0
@@ -120,6 +156,7 @@ internal class FakeDumateUpstream {
             val desktop = isDesktop(ex)
             if (desktop) {
                 lastDesktopBonusHeaders = headers
+                lastDesktopBonusBody = ex.requestBody.readBytes().toString(Charsets.UTF_8)
                 desktopBonusCalls += 1
                 if (desktopBonusStatus != 200 || desktopBonusBody.isNotEmpty()) {
                     respond(ex, desktopBonusStatus, desktopBonusBody, "application/json")
@@ -135,6 +172,7 @@ internal class FakeDumateUpstream {
                 return@createContext
             }
             lastBonusHeaders = headers
+            lastBonusBody = ex.requestBody.readBytes().toString(Charsets.UTF_8)
             webBonusCalls += 1
             if (bonusStatus != 200 || bonusBody.isNotEmpty()) {
                 respond(ex, bonusStatus, bonusBody, "application/json")
@@ -170,10 +208,13 @@ internal class FakeDumateUpstream {
     private fun headerMap(ex: HttpExchange): Map<String, String> =
         ex.requestHeaders.entries.associate { (k, v) -> k.lowercase() to (v.firstOrNull().orEmpty()) }
 
-    /** 是不是客户端（desktop）那一端：看 X-Dumate-Client-Type 头。 */
-    private fun isDesktop(ex: HttpExchange): Boolean =
-        ex.requestHeaders.getFirst(DumateConstants.CLIENT_TYPE_HEADER)
+    /** 是不是客户端（desktop）那一端：按实例角色，未指定角色时看 X-Dumate-Client-Type 头。 */
+    private fun isDesktop(ex: HttpExchange): Boolean = when (role) {
+        "web" -> false
+        "console" -> true
+        else -> ex.requestHeaders.getFirst(DumateConstants.CLIENT_TYPE_HEADER)
             ?.equals(DumateConstants.CLIENT_TYPE_DESKTOP, ignoreCase = true) == true
+    }
 
     private fun respond(
         ex: HttpExchange,
