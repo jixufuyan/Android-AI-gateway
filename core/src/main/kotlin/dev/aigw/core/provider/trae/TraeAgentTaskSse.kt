@@ -1,6 +1,12 @@
+/*
+ * Trae `create_agent_task` 的 SSE 事件解析与 OpenAI 翻译。
+ *
+ * 事件语义结论参考（仅行为与结论，代码为重写，详见 THIRD-PARTY-NOTICES.md）：
+ *  - magpie-community/plugins（MIT）：packages/trae/agentv3.mjs；
+ *  - iJetLi/dsh-providers-hub 的 docs/agent-notes/trae-agent-task.md。
+ */
 package dev.aigw.core.provider.trae
 
-import com.google.gson.Gson
 import com.google.gson.JsonArray
 import com.google.gson.JsonElement
 import com.google.gson.JsonNull
@@ -38,8 +44,7 @@ class AgentTaskSseParser {
                 null
             }
             line.startsWith("data:") -> {
-                // SSE 规范：每条 data 行去一个前导空格（官方客户端是 `data: {..}` 带空格的形态）
-                data.append(line.removePrefix("data:").removePrefix(" "))
+                data.append(line.removePrefix("data:"))
                 null
             }
             else -> null
@@ -93,8 +98,8 @@ internal fun AgentTaskRawEvent.failureOrNull(): Pair<Long, String>? {
  *  - `output` / `message`：正文取 `d.response ?? d.content`；
  *  - `tool_call`：按 `toolcall_id || tool_call_id || id` 聚合，arguments 可能是被任意切分的
  *    JSON 字符串片段，也可能逐 key 累积；
- *  - `token_usage`：映射成平铺 `prompt_tokens` / `completion_tokens` / `cache_read_input_tokens` /
- *    `cache_creation_input_tokens` / `reasoning_tokens`；
+ *  - `token_usage`：映射成平铺 `prompt_tokens` / `completion_tokens` /
+ *    `cache_read_input_tokens` / `cache_creation_input_tokens` / `reasoning_tokens`；
  *  - `turn_completion` / `done` / `chat_done`：正常结束。
  */
 class AgentTaskTranslator(
@@ -162,13 +167,6 @@ class AgentTaskTranslator(
         val callId = d.str("toolcall_id").ifEmpty { d.str("tool_call_id") }
             .ifEmpty { d.str("toolCallId") }.ifEmpty { d.str("id") }.trim()
         val name = d.str("tool_name").ifEmpty { d.str("name") }.trim()
-        // 占位槽位工具（available_tool_list 补齐用的 __trae_client_tool_slot_N）不是真实工具调用，
-        // 模型偶尔会照着名字调，直接丢弃（NextAgentX #367 修复同款）
-        if (name.startsWith(TraeAgentTask.TOOL_SLOT_PREFIX) ||
-            callId.startsWith(TraeAgentTask.TOOL_SLOT_PREFIX)
-        ) {
-            return
-        }
         if (callId.isEmpty() && name.isEmpty()) return
         val key = callId.ifEmpty { "name:$name" }
         val call = calls.getOrPut(key) { ToolCallAggregate(callId.ifEmpty { "call_${calls.size}" }, name) }
@@ -196,7 +194,7 @@ class AgentTaskTranslator(
         var index = 0
         for (call in calls.values) {
             val unwrapped = unwrapCall(call.name, mergeArgs(call.pieces))
-            if (unwrapped.first.isEmpty() || unwrapped.first.startsWith(TraeAgentTask.TOOL_SLOT_PREFIX)) continue
+            if (unwrapped.first.isEmpty()) continue
             toolCalls.add(
                 JsonObject().apply {
                     addProperty("index", index++)
@@ -260,6 +258,8 @@ class AgentTaskTranslator(
     // ------------------------------------------------------------------ 工具解包
 
     private fun unwrapCall(name: String, args: JsonObject): Pair<String, JsonObject> {
+        // 占位槽只为满足 available_tool_list 准入门槛，不对应可调用工具：上游若把它当工具调回来，丢弃
+        if (TraeAgentTask.isPlaceholderToolName(name)) return "" to JsonObject()
         if (name != "run_mcp") {
             if (!declaredTools.contains(name) && name.startsWith("client_")) {
                 val stripped = name.removePrefix("client_")
@@ -269,6 +269,7 @@ class AgentTaskTranslator(
         }
         var inner = args.str("tool_name").ifEmpty { args.str("name") }.trim()
         if (inner.isEmpty()) return name to args
+        if (TraeAgentTask.isPlaceholderToolName(inner)) return "" to JsonObject()
         if (!declaredTools.contains(inner) && inner.startsWith("client_")) {
             val stripped = inner.removePrefix("client_")
             if (declaredTools.contains(stripped)) inner = stripped
@@ -386,14 +387,14 @@ class AgentTaskTranslator(
     }
 
     companion object {
-        private val errorGson = Gson()
+        private val errorGson = com.google.gson.Gson()
     }
 }
 
 /** agent-task 流内错误码 → 统一错误分类（供流内错误帧与 provider 决策共用）。 */
 internal fun errorKindOf(code: Long, message: String): ErrorKind {
     val text = message.lowercase()
-    if (code == 4011L || text.contains("access_rejected")) return ErrorKind.SOFT_RATE
+    if (code == 4011L || text.contains("access_rejected")) return ErrorKind.ENDPOINT_REJECTED
     return when (code) {
         1001L -> ErrorKind.SESSION_DEAD
         1005L -> ErrorKind.MODEL_LIMIT
@@ -501,8 +502,7 @@ internal class AgentTaskTailPump(
 
 /** agent-task 流内错误 → 对用户可读的一句人话（端点拒绝不复述上游内部码）。 */
 internal fun agentTaskErrorMessage(kind: ErrorKind, message: String): String = when {
-    kind == ErrorKind.SOFT_RATE && message.contains("access_rejected", ignoreCase = true) ->
-        TraeErrors.ENDPOINT_REJECTED_MESSAGE
+    kind == ErrorKind.ENDPOINT_REJECTED -> TraeErrors.ENDPOINT_REJECTED_MESSAGE
     message.isNotEmpty() -> message
     else -> "上游 agent 任务返回错误"
 }

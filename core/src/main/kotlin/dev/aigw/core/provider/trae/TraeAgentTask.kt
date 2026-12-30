@@ -1,10 +1,19 @@
+/*
+ * Trae `create_agent_task` 通道的请求构造与 AES-256-GCM 加密。
+ *
+ * 协议结论参考（仅行为与结论，代码为重写，详见 THIRD-PARTY-NOTICES.md）：
+ *  - magpie-community/plugins（MIT）：packages/trae/agentv3.mjs 的 4011 结论与 create_agent_task 请求/事件形状；
+ *  - iJetLi/dsh-providers-hub 的 docs/agent-notes/trae-agent-task.md（结论参考）；
+ *  - shuishuipingan/trae2api-hub（MIT）：加密体与图片链路结论。
+ */
 package dev.aigw.core.provider.trae
 
 import com.google.gson.JsonArray
 import com.google.gson.JsonElement
-import com.google.gson.JsonNull
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
+import dev.aigw.core.protocol.FALLBACK_CONVERSATION_ID
+import dev.aigw.core.protocol.stableConversationId
 import dev.aigw.core.util.arrayOrNull
 import dev.aigw.core.util.objOrNull
 import dev.aigw.core.util.randomHex
@@ -20,32 +29,28 @@ import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
 /**
- * Trae `create_agent_task` 通道的请求构造与 AES-256-GCM 加密。
+ * Trae 对话通道选择。
  *
- * 为什么必须有这条通道：2026-12-26 起 Trae CN 网关对 SOLO 插件通道 `llm_utils_chat`
- * 全面回 403 `4011 access_rejected [U002]`；官方桌面客户端走的
- * `/api/agent/v3/create_agent_task`（加密体）仍然 200。
- *
- * 协议结论（社区多份真机复现的共识；参考 NextAgentX/qoder-trae-workbuddy-switch 的
- * `agent_v3.rs`、magpie-community/plugins 与 shuishuipingan/trae2api-hub，仅参考行为与结论、
- * 代码为本工程重写）：
- *  - 根密钥 32 字节（客户端固定协议常量，不是账号凭据）；每请求随机 8 字节 salt（hex 16
- *    走 `X-Request-Pin`）；实际密钥 = 根密钥前 8 字节与 salt 逐字节 XOR + 后 24 字节；
- *  - 12 字节随机 nonce；AAD 为 `X-Requested-At`（unix 秒字符串）；
- *  - 传输格式 `base64(nonce || ciphertext || tag)`，Content-Type 仍是 application/json；
- *  - 只做非 Max 通路（`mode_type: 0`），模型名必须去掉 `-max` 后缀（否则 4001 config item is empty）；
- *  - 同一 session_id 最多用 3 轮，第 4 轮上游回流 4000105（missing history count exceeded）；
- *  - **`available_tool_list` 自 2026-12-26 起做条数校验：0–9 项 403 access_rejected [U002]、
- *    10+ 项 200**（issue #367 的对照实验：同一 token 同一请求体只改条数）。
- *    该字段是**工具名字符串数组**：真实工具写 `client_<name>`，不足 16 项用
- *    `__trae_client_tool_slot_<index>` 占位补齐（无工具时也发 16 个占位名）。
+ * - [AUTO]：CN 且不含图片的请求优先走 [AGENT_TASK]，失败属于 4011/`access_rejected`
+ *   类时回退 [LEGACY]（反之亦然）；Global 与含图片的请求保持 [LEGACY]。
+ * - [AGENT_TASK]：只走 `create_agent_task`（未配置密钥时直接失败）。
+ * - [LEGACY]：只走 `llm_utils_chat`。
  */
 enum class TraeChatTransport { AUTO, AGENT_TASK, LEGACY }
 
 /** 加密后的 `create_agent_task` 请求体与配套请求头（[pin] 为 8 字节 salt 的 hex，[at] 为 unix 秒）。 */
 data class AgentTaskSealed(val body: String, val pin: String, val at: String)
 
-/** `create_agent_task` 请求体的 AES-256-GCM 加密。 */
+/**
+ * `create_agent_task` 请求体的 AES-256-GCM 加密。
+ *
+ * 协议（社区多份真机复现的共识结论，见 [TraeAgentTask] 的注释）：
+ *  - 根密钥 32 字节，**由使用者自行提供**（本实现不内置任何密钥，也不会编造常量）；
+ *  - 每次请求随机 8 字节 salt（hex 16 字符，放 `X-Request-Pin`）；
+ *  - 实际密钥 = 根密钥前 8 字节与 salt 逐字节 XOR + 根密钥后 24 字节；
+ *  - 12 字节随机 nonce；AAD 为 `X-Requested-At` 的 ASCII 字符串；
+ *  - 传输格式 `base64(nonce || ciphertext || tag)`，Content-Type 仍是 application/json。
+ */
 object TraeAgentTaskCrypto {
 
     private val random = SecureRandom()
@@ -116,7 +121,7 @@ object TraeAgentTaskCrypto {
 /**
  * Trae 官方桌面客户端的 `create_agent_task` 加解密根密钥（32 字节）。
  *
- * 客户端里的固定协议常量，不是账号凭据。来源：magpie-community/plugins
+ * 这是客户端里的固定协议常量，不是账号凭据。来源：magpie-community/plugins
  * （`@magpie-community/opencode-trae-auth`，MIT，npm 0.2.93 `agentv3.mjs` 的 `BASE_KEY`）。
  * 按社区约定不写连续十六进制明文，而是逐字节 XOR 掩码后 base64 存放、运行时还原
  * （只提高随手复制的门槛，不是安全边界）。若客户端升级更换密钥，需同步更新这里。
@@ -135,6 +140,17 @@ object TraeAgentTaskKey {
 
 /**
  * `create_agent_task` 线协议：请求体构造、消息拍平、工具挂载与会话号轮换。
+ *
+ * 协议结论参考（仅行为与结论，代码为重写）：
+ *  - magpie-community/plugins（MIT）：`packages/trae/agentv3.mjs` 的 4011 结论与
+ *    create_agent_task 请求/事件形状；
+ *  - iJetLi/dsh-providers-hub 的 `docs/agent-notes/trae-agent-task.md`（结论参考）；
+ *  - shuishuipingan/trae2api-hub（MIT）：加密体与图片链路结论。
+ *
+ * 本实现只做非 Max 通路（`mode_type: 0`）；Max 态需要 `mode_type: 1` +
+ * `model_selection_strategy: "max"` 等 6 个字段，尚未实现。图片上传链路
+ * （`get_resource_upload_url` 三步）未实现，含图请求仍走 `llm_utils_chat`。
+ * 根密钥见 [TraeAgentTaskKey]。
  */
 object TraeAgentTask {
 
@@ -150,23 +166,19 @@ object TraeAgentTask {
     /** 上游回流「missing history count exceeded」的业务码。 */
     const val SESSION_EXHAUSTED_CODE = 4000105L
 
-    /**
-     * `available_tool_list` 的槽位数。Trae CN 2026-12-26 起对该字段做数量校验：
-     * 0–9 项 → 403 `4011 access_rejected [U002]`，10 项及以上 → 200。取 16 比最低阈值 10 更稳。
-     */
-    const val TOOL_SLOTS = 16
-    const val TOOL_SLOT_PREFIX = "__trae_client_tool_slot_"
-
     private const val IMAGE_PLACEHOLDER = "[历史图片]"
+
+    /** `available_tool_list` 的最小项数：低于 10 上游就 403，取 16 与社区实测一致。 */
+    private const val AVAILABLE_TOOL_SLOTS = 16
 
     /**
      * 模型名归一：去掉 `__xxx` 内部后缀，并**必须去掉 `-max` 后缀**
-     * （非 Max 通路显式 `mode_type: 0`，带 -max 上游回 4001 config item is empty）。
+     * （否则上游回 4001 config item is empty，非 Max 通路显式 `mode_type: 0`）。
      */
     fun normalizeModel(model: String): String =
         model.trim().substringBefore("__").removeSuffix("-max")
 
-    /** 请求体里是否含图片（含图的请求保持 `llm_utils_chat` 路径：图片上传链路未实现）。 */
+    /** 请求体里是否含图片（含图的请求保持 `llm_utils_chat` 路径）。 */
     fun containsImage(openAiBody: String): Boolean {
         val obj = runCatching { JsonParser.parseString(openAiBody).asJsonObject }.getOrNull() ?: return false
         val messages = obj.arrayOrNull("messages") ?: return false
@@ -183,30 +195,10 @@ object TraeAgentTask {
         return false
     }
 
-    /** 本轮声明给模型的工具名集合（回包时识别 `client_<name>` 前缀用）。 */
+    /** 本轮声明给模型的工具名集合（用于回包时也识别 `client_<name>` 前缀）。 */
     fun declaredToolNames(openAiBody: String): Set<String> {
         val obj = runCatching { JsonParser.parseString(openAiBody).asJsonObject }.getOrNull() ?: return emptySet()
         return offeredTools(obj).map { it.name }.toSet()
-    }
-
-    /**
-     * `available_tool_list`：工具名字符串数组。真实工具发 `client_<name>`，不足 [TOOL_SLOTS] 项
-     * 用占位名补齐（2026-12-26 起条数 <10 会 403，见 [TOOL_SLOTS]）；无工具时也发 16 个占位名。
-     * 响应侧由 [AgentTaskSseParser] 过滤占位名工具调用。
-     */
-    fun availableToolList(toolNames: List<String>): JsonArray {
-        val labels = LinkedHashSet<String>()
-        for (name in toolNames) {
-            val trimmed = name.trim()
-            if (trimmed.isNotEmpty()) labels.add("client_$trimmed")
-        }
-        val names = labels.toList()
-        val length = maxOf(TOOL_SLOTS, names.size)
-        return JsonArray().apply {
-            for (index in 0 until length) {
-                add(names.getOrElse(index) { "$TOOL_SLOT_PREFIX$index" })
-            }
-        }
     }
 
     /**
@@ -499,6 +491,29 @@ object TraeAgentTask {
         return seen.values.toList()
     }
 
+    /**
+     * `available_tool_list`：Trae CN 自 2026-12-26 起要求它至少 10 项，空数组或过短会
+     * 直接回 403 `access_rejected [U002]`（实测 0~9 项被拒、10 项以上 200）。
+     *
+     * 真实工具名原样放入，不足 [AVAILABLE_TOOL_SLOTS] 项用唯一占位名补齐；占位名不会被
+     * 当作真实工具发下去（响应侧 [isPlaceholderToolName] 过滤）。
+     */
+    fun availableToolList(toolNames: List<String>): JsonArray {
+        val count = maxOf(toolNames.size, AVAILABLE_TOOL_SLOTS)
+        return JsonArray().apply {
+            for (i in 0 until count) {
+                add(toolNames.getOrNull(i) ?: placeholderToolName(i))
+            }
+        }
+    }
+
+    /** 占位槽工具名（仅满足准入门槛，不对应任何可调用工具）。 */
+    fun placeholderToolName(index: Int): String = "__trae_client_tool_slot_$index"
+
+    /** 是否是占位槽工具名：上游若把它当工具调回来，不能交给客户端。 */
+    fun isPlaceholderToolName(name: String): Boolean =
+        name.removePrefix("client_").startsWith("__trae_client_tool_slot_")
+
     private fun mcpTools(obj: JsonObject): DeclaredTools {
         val offered = offeredTools(obj)
         val names = JsonObject()
@@ -572,7 +587,7 @@ object TraeAgentTask {
         fun s(key: String, value: String) = v.addProperty(key, value)
         fun bool(key: String, value: Boolean) = v.addProperty(key, value)
         fun num(key: String, value: Int) = v.addProperty(key, value)
-        fun nul(key: String) = v.add(key, JsonNull.INSTANCE)
+        fun nul(key: String) = v.add(key, null)
 
         s("agent_name", "Agent")
         s("agent_type", "solo_agent")
@@ -657,4 +672,8 @@ object TraeAgentTask {
         nul("is_scheduled_task")
         return v
     }
+
+    /** 请求体里生成的 conversation_id（同会话稳定；缺消息时用固定兜底值）。 */
+    fun conversationIdOf(openAiBody: String): String =
+        stableConversationId(openAiBody).ifEmpty { FALLBACK_CONVERSATION_ID }
 }

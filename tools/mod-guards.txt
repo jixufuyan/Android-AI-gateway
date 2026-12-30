@@ -80,21 +80,23 @@ app/src/main/kotlin/dev/aigw/app/ui/ModelsScreen.kt|val rateLabel = extra["rate"
 app/src/main/kotlin/dev/aigw/app/MainActivity.kt|val lastSubPage = remember|二级页退出动画期间要用冻结的页面渲染（否则滑走的是空容器，返回观感生硬）
 app/src/main/kotlin/dev/aigw/app/MainActivity.kt|slideInVertically(|底栏返回时要有滑入位移，不能只做线性淡入
 
-# Trae create_agent_task 通道（2026-12-29，修 Trae CN 403 access_rejected [U002]）
-# 上游 xibai6668 主线暂无这条通道，本 fork 独有。合并上游后若 Trae 又全量 403，先跑 check-guards.sh。
-core/src/main/kotlin/dev/aigw/core/provider/trae/TraeAgentTask.kt|const val TOOL_SLOTS = 16|available_tool_list 必须补到 16 槽（条数 <10 会 403，NextAgentX #367）
+# Trae create_agent_task 通道（2026-12-29 起）
+# 2026-12-30 合并上游 v2.38.16 后，该通道上游主线已自带（TraeAgentTask/TraeAgentTaskSse/
+# TraeHeaders.agentTask/TraeErrors.ENDPOINT_REJECTED 全部来自上游），下列条目保留作
+# 「被删/被改回去」的回归护栏：若特征串丢失，先看是不是上游又重构了 trae 包。
+core/src/main/kotlin/dev/aigw/core/provider/trae/TraeAgentTask.kt|AVAILABLE_TOOL_SLOTS = 16|available_tool_list 必须补到 16 槽（条数 <10 会 403，NextAgentX #367）
 core/src/main/kotlin/dev/aigw/core/provider/trae/TraeAgentTask.kt|__trae_client_tool_slot_|占位工具名（真实工具 client_ 前缀，不足 16 项用占位补齐）
 core/src/main/kotlin/dev/aigw/core/provider/trae/TraeAgentTask.kt|fun availableToolList(|16 槽位构造（无工具时也发 16 个占位名）
 core/src/main/kotlin/dev/aigw/core/provider/trae/TraeAgentTask.kt|MASKED_BASE64|客户端固定根密钥（XOR 掩码存放，不写明文）
 core/src/main/kotlin/dev/aigw/core/provider/trae/TraeAgentTask.kt|fun buildRequest(|create_agent_task 明文请求体构造
 core/src/main/kotlin/dev/aigw/core/provider/trae/TraeAgentTask.kt|class Sessions(|session_id 3 轮轮换 + 4000105 自愈
 core/src/main/kotlin/dev/aigw/core/provider/trae/TraeAgentTaskSse.kt|class AgentTaskTranslator(|create_agent_task 事件 → OpenAI chunk 翻译
-core/src/main/kotlin/dev/aigw/core/provider/trae/TraeAgentTaskSse.kt|TOOL_SLOT_PREFIX|响应侧过滤占位名工具调用
+core/src/main/kotlin/dev/aigw/core/provider/trae/TraeAgentTask.kt|fun isPlaceholderToolName(|响应侧过滤占位名工具调用
 core/src/main/kotlin/dev/aigw/core/provider/trae/TraeAgentTaskSse.kt|fun aggregateAgentTaskSse(|非流式聚合整帧
 core/src/main/kotlin/dev/aigw/core/provider/trae/TraeHeaders.kt|X-Helios|SDK 双头（缺任一 403 access_rejected；不得下沉到 solo）
 core/src/main/kotlin/dev/aigw/core/provider/trae/TraeHeaders.kt|X-Medusa|SDK 双头（与 X-Custom-Trace-Id 同源随机）
 core/src/main/kotlin/dev/aigw/core/provider/trae/TraeChatClient.kt|fun openAgentTaskStream(|agent 通道出站（AES-GCM 密文 + agentTask 头）
 core/src/main/kotlin/dev/aigw/core/provider/trae/TraeErrors.kt|ENDPOINT_REJECTED|403+access_rejected 端点拒绝分类（必须先于 4011→限流）
 core/src/main/kotlin/dev/aigw/core/provider/trae/TraeErrors.kt|fun isEndpointRejected(|端点拒绝判定（不硬编码 U002 后缀）
-core/src/main/kotlin/dev/aigw/core/provider/trae/TraeProvider.kt|private fun openAgentChat(|CN 非图片请求主通道 + 端点拒绝回退 legacy + 4000105 换 session 重放
-core/src/main/kotlin/dev/aigw/core/provider/trae/TraeProvider.kt|agentSessions.allocate(|session 轮换调用点
+core/src/main/kotlin/dev/aigw/core/provider/trae/TraeProvider.kt|val prefersAgentTask = region == TraeRegion.CN|CN 非图片请求主通道 + 端点拒绝回退 legacy + 4000105 换 session 重放
+core/src/main/kotlin/dev/aigw/core/provider/trae/TraeProvider.kt|agentTaskSessions.allocate(|session 轮换调用点

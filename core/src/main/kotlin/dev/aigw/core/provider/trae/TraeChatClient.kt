@@ -22,10 +22,10 @@ class TraeChatClient(
     private val host: String,
     private val idleTimeoutMs: Int = TraeHttp.STREAM_IDLE_TIMEOUT_MS,
     /**
-     * `create_agent_task` 的 AES-256-GCM 根密钥（32 字节）。缺省为 null 时该通道不可用。
-     * 默认取 [TraeAgentTaskKey.rootKey]（客户端固定协议常量）。
+     * `create_agent_task` 的 AES-256-GCM 根密钥（32 字节），由使用者自行提供。
+     * 缺省为 null：该通道不可用（不硬编码、不编造密钥）。
      */
-    private val agentTaskKey: () -> ByteArray? = { TraeAgentTaskKey.rootKey },
+    private val agentTaskKey: () -> ByteArray? = { null },
     private val clock: () -> Long = ::nowSeconds,
 ) {
 
@@ -74,7 +74,7 @@ class TraeChatClient(
     fun openAgentTaskStream(account: TraeAccount, plainJson: String): TraeChatCall {
         val key = agentTaskKey()
         if (key == null || key.size != 32) {
-            return TraeChatCall(0, null, "未配置 create_agent_task 密钥（需 32 字节根密钥）")
+            return TraeChatCall(0, null, "未配置 create_agent_task 密钥（需 32 字节根密钥，由使用者自行提供）")
         }
         val at = clock()
         val sealed = TraeAgentTaskCrypto.seal(

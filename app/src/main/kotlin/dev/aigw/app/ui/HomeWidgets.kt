@@ -600,16 +600,20 @@ internal fun HomeMetricsWidget(
 
 @Composable
 private fun Tile(modifier: Modifier, label: String, content: @Composable ColumnScope.() -> Unit) {
-    val miuix = LocalUiStyle.current == UiStyle.Miuix
+    val style = LocalUiStyle.current
+    val miuix = style == UiStyle.Miuix
+    val md3 = style == UiStyle.Md3
     Column(
         modifier = modifier
             .height(92.dp)
             .clip(MaterialTheme.shapes.large)
-            .background(MaterialTheme.colorScheme.surface)
+            .background(
+                if (md3) MaterialTheme.colorScheme.surfaceContainerHighest else MaterialTheme.colorScheme.surface,
+            )
             // Miuix 风格不画外描边（HyperOS 卡片靠留白分层），默认风格保留 1dp 发丝边。
             // 内边距/行距沿用本 fork 压缩后的 10/5——卡片高度是 92dp，按原版 12/6 会顶掉数字行。
             .then(
-                if (miuix) {
+                if (miuix || md3) {
                     Modifier
                 } else {
                     Modifier.border(1.dp, MaterialTheme.colorScheme.outline, MaterialTheme.shapes.large)
@@ -620,8 +624,8 @@ private fun Tile(modifier: Modifier, label: String, content: @Composable ColumnS
     ) {
         Text(
             text = label,
-            style = MaterialTheme.typography.labelSmall,
-            letterSpacing = 0.8.sp,
+            style = if (md3) MaterialTheme.typography.labelMedium else MaterialTheme.typography.labelSmall,
+            letterSpacing = if (md3) 0.sp else 0.8.sp,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             maxLines = 1,
         )
