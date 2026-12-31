@@ -1,7 +1,12 @@
 package dev.aigw.app.ui
 
+import android.content.Intent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -20,6 +25,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import dev.aigw.app.ui.providers.ProviderUiActions
@@ -47,6 +53,36 @@ fun ProviderDetailScreen(
     val creditPacks = rememberUpdatedState(state.creditPacks)
     val taskLists = rememberUpdatedState(state.taskLists)
     val pointsBills = rememberUpdatedState(state.pointsBills)
+    // 应用内网页登录的当前供应商（非空时整页被登录页覆盖，目前只有百度搭子）
+    val activeLogin = remember { mutableStateOf("") }
+    // 智谱清言：独立 Activity（Compose 容器里 agentmore 渲染白屏，Activity 模式已验证可用）
+    val context = LocalContext.current
+    val chatglmLoginLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        val payload = result.data?.getStringExtra(ChatglmLoginActivity.EXTRA_PAYLOAD).orEmpty()
+        if (payload.isNotEmpty()) {
+            viewModel.completeCookieLogin("chatglm", payload)
+        }
+    }
+    // 玻尔：独立 Activity（Compose AndroidView 里 WebView 白屏，Activity 模式与智谱清言同款）
+    val bohrLoginLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        val payload = result.data?.getStringExtra(BohrLoginActivity.EXTRA_PAYLOAD).orEmpty()
+        if (payload.isNotEmpty()) {
+            viewModel.completeCookieLogin("bohr", payload)
+        }
+    }
+    // 小浣熊：内置 WebView 登录页，返回的回调链接走与粘贴导入同一条换取链路
+    val raccoonLoginLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        val payload = result.data?.getStringExtra(RaccoonLoginActivity.EXTRA_PAYLOAD).orEmpty()
+        if (payload.isNotEmpty()) {
+            viewModel.importCredentials("raccoon", payload)
+        }
+    }
     val actions = remember(viewModel, providerId) {
         ProviderUiActions(
             // 登录一律交给系统浏览器：本机 WebView 渲染异常（整页缩放错乱、输入框文字镜像），
@@ -58,6 +94,38 @@ fun ProviderDetailScreen(
                     viewModel.sendSmsCode(id, phone, ccode, onResult)
                 } else {
                     viewModel.smsLogin(id, phone, code, ccode, onResult)
+                }
+            },
+            onLoginWebView = {
+                id ->
+                if (id == "chatglm") {
+                    // 智谱清言：独立 Activity 自己清旧登录态，不走 cookie 罐预清。
+                    // 把已导入账号的 uid 一起带过去：轮询到的还是旧账号时不自动返回，
+                    // 否则一打开就被旧登录态顶回去（重复导入同一账号），永远加不了新账号
+                    val intent = Intent(context, ChatglmLoginActivity::class.java)
+                    intent.putExtra(
+                        ChatglmLoginActivity.EXTRA_EXISTING_UIDS,
+                        accounts.joinToString(",") { it.uid },
+                    )
+                    chatglmLoginLauncher.launch(intent)
+                } else if (id == "raccoon") {
+                    // 小浣熊：内置 WebView（系统浏览器接不住 127.0.0.1 回环回调）
+                    raccoonLoginLauncher.launch(Intent(context, RaccoonLoginActivity::class.java))
+                } else if (id == "dumate") {
+                    // 先清 cookie 罐再进登录页：罐里旧登录态会让新登录拿到
+                    // 对不上设备指纹的凭证，表现为「登录成功却换不到 token」
+                    DumateLoginWebView.clearJar()
+                    activeLogin.value = id
+                } else if (id == "bohr") {
+                    // 玻尔：独立 Activity（同智谱清言——Compose AndroidView 里 WebView 白屏）
+                    val intent = Intent(context, BohrLoginActivity::class.java)
+                    intent.putExtra(
+                        BohrLoginActivity.EXTRA_EXISTING_UIDS,
+                        accounts.joinToString(",") { it.uid },
+                    )
+                    bohrLoginLauncher.launch(intent)
+                } else {
+                    viewModel.notice("该供应商不支持网页登录")
                 }
             },
             onImport = { id, raw -> viewModel.importCredentials(id, raw) },
@@ -99,6 +167,7 @@ fun ProviderDetailScreen(
     // 供应商级设置（启停）：engine 侧带缓存，读它不会每帧打盘
     val providerSettings = viewModel.providerSettings(providerId)
 
+    Box(modifier = Modifier.fillMaxSize()) {
     PageScaffold(
         title = info?.displayName ?: providerId,
         subtitle = "${accounts.size} 个账号 · 可用 ${accounts.count { it.usable }}",
@@ -167,6 +236,22 @@ fun ProviderDetailScreen(
         ui.SettingsSection(providerSettings) { updated ->
             viewModel.updateProviderSettings(providerId, updated)
         }
+
+    }
+
+    // 应用内网页登录：覆盖在外层 Box 之上（不能放进 PageScaffold 的可滚动内容——
+    // 那会被当成普通 item 追加在页面末尾滚出视野，表现为「点按钮没反应」）。
+    // 登录成功/取消都会销毁这个 WebView。
+    if (activeLogin.value.isNotEmpty()) {
+        val loginProvider = activeLogin.value
+        DumateLoginScreen(
+            onDone = { cookie ->
+                activeLogin.value = ""
+                viewModel.completeCookieLogin(loginProvider, cookie)
+            },
+            onCancel = { activeLogin.value = "" },
+        )
+    }
     }
 }
 

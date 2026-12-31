@@ -100,3 +100,12 @@ core/src/main/kotlin/dev/aigw/core/provider/trae/TraeErrors.kt|ENDPOINT_REJECTED
 core/src/main/kotlin/dev/aigw/core/provider/trae/TraeErrors.kt|fun isEndpointRejected(|端点拒绝判定（不硬编码 U002 后缀）
 core/src/main/kotlin/dev/aigw/core/provider/trae/TraeProvider.kt|val prefersAgentTask = region == TraeRegion.CN|CN 非图片请求主通道 + 端点拒绝回退 legacy + 4000105 换 session 重放
 core/src/main/kotlin/dev/aigw/core/provider/trae/TraeProvider.kt|agentTaskSessions.allocate(|session 轮换调用点
+
+# 供应商详情页：登录分发（回归护栏 —— 2026-12-31 合并后整文件取上游导致四家登录点了没反应）
+# 上游版没有 onLoginWebView 分发（默认空实现），合并时务必保留 fork 这段。
+app/src/main/kotlin/dev/aigw/app/ui/ProviderDetailScreen.kt|onLoginWebView = {|登录按钮必须挂到 onLoginWebView 分发（空实现=点了没反应）
+app/src/main/kotlin/dev/aigw/app/ui/ProviderDetailScreen.kt|ChatglmLoginActivity::class.java|智谱清言走独立 Activity 登录
+app/src/main/kotlin/dev/aigw/app/ui/ProviderDetailScreen.kt|BohrLoginActivity::class.java|玻尔走独立 Activity 登录
+app/src/main/kotlin/dev/aigw/app/ui/ProviderDetailScreen.kt|RaccoonLoginActivity::class.java|小浣熊走内置 WebView Activity 登录
+app/src/main/kotlin/dev/aigw/app/ui/ProviderDetailScreen.kt|DumateLoginWebView.clearJar()|百度搭子先清 cookie 罐再进应用内网页登录
+app/src/main/kotlin/dev/aigw/app/ui/ProviderDetailScreen.kt|activeLogin.value|应用内网页登录覆盖层（放在外层 Box，不能进滚动内容）
