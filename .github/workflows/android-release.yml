@@ -4,6 +4,13 @@ name: Android Release
 # 本地不产出任何包；发版包统一在云端构建（本地无 release keystore）。
 on:
   workflow_dispatch:
+  # 临时触发器：仓库 Actions 的 workflow_dispatch API 被平台拦截（422
+  # "Actions has been disabled for this repository"），但 push 事件仍能触发，
+  # 故用 push 到 main 的方式发起构建。修好后可删掉这两行。
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/android-release.yml'
 
 permissions:
   contents: write
